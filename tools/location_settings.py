@@ -1,21 +1,22 @@
 """Where "is car location switched on?" is kept, shared by the logger and the dashboard.
 
-Two small files in the data directory:
+One small file in the data directory:
   location.json        {"enabled": true}       written by the dashboard when the owner flips the switch
-  location_state.json  {"unsupported_at": 123} written by the logger when CarLinko answers 50052
+
+(What the logger learned about a car CarLinko has no position for, 50052, is not kept here: it lives in the
+`loc_state` table of carlinko.db, which survives a restart and which the dashboard reads for its status.)
 
 The switch cannot live in creds.json: on Railway, railway_start.sh rewrites that file from CREDS_JSON on
 every boot, which would quietly undo a toggle at the next deploy. creds.json's own `location` key still
 works, as the default for a dashboard whose owner has never touched the switch. The intervals and the
 retention (location_interval, location_parked_interval, location_keep_days) stay creds.json-only.
 
-Both processes read these files on every use (they hold a few bytes), so a change takes effect without
+Both processes read the file on every use (it holds a few bytes), so a change takes effect without
 restarting anything."""
 import json
 import os
 
 SETTINGS_FILE = "location.json"
-STATE_FILE = "location_state.json"
 KEEP_DAYS_DEFAULT = 90
 
 
@@ -66,27 +67,8 @@ def enabled(data_dir, creds=None):
 
 
 def set_enabled(data_dir, on):
-    """Flip the switch. Switching on also forgets a 50052, so the logger asks CarLinko again."""
+    """Flip the switch. The logger sees it within one tick; switching off is also what makes it forget a 50052."""
     _write(os.path.join(data_dir, SETTINGS_FILE), {"enabled": bool(on)})
-    if on:
-        clear_unsupported(data_dir)
-
-
-def unsupported(data_dir):
-    """True while CarLinko's last answer was 50052 (no position for this car)."""
-    at = _read(os.path.join(data_dir, STATE_FILE)).get("unsupported_at")
-    return isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0
-
-
-def mark_unsupported(data_dir, now):
-    _write(os.path.join(data_dir, STATE_FILE), {"unsupported_at": int(now)})
-
-
-def clear_unsupported(data_dir):
-    try:
-        os.unlink(os.path.join(data_dir, STATE_FILE))
-    except OSError:
-        pass
 
 
 def keep_days(creds):

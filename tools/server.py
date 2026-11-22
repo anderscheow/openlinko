@@ -3032,7 +3032,7 @@ def control_verdict(op, data):
 # one poller), every dashboard just reads. Off until the owner switches it on (location_settings.py); never in demo.
 ROUTE_PAD = 300           # s either side of an outing: picks up the fix read as it stopped
 ROUTE_MAX_SPAN = 3 * 86400
-ROUTE_MAX_POINTS = 20000  # 3 days of non-stop driving at the 10 s minimum interval is ~26k; plenty
+ROUTE_MAX_POINTS = 20000  # 3 days of non-stop driving at the 30 s minimum interval is ~8.6k; plenty
 TS_MAX = 2 ** 40          # sanity bound for ?from/?to (SQLite INTEGER would overflow on silly input)
 
 def _location_on():
@@ -3050,14 +3050,20 @@ def _positions(sql, args):
     finally:
         conn.close()
 
+def _location_gave_up():
+    """True while the logger has paused, or closed for good, because CarLinko answers 50052 for this car and
+    it has never had a fix: the `loc_state` rows the logger keeps for its daily checks (see logger.py)."""
+    return bool(_positions("SELECT 1 FROM loc_state WHERE k IN ('paused_until', 'closed') LIMIT 1", ()))
+
 def _location_status(enabled, has_fix):
-    """Why there is, or is not, a pin: off (switched off, or demo), unsupported (CarLinko answered 50052
-    for this car), waiting (on, nothing recorded yet) or ok."""
+    """Why there is, or is not, a pin: off (switched off, or demo), ok (there is a fix; a car that has had
+    one supports location, its 50052s are gaps), unsupported (CarLinko has no position for this car: the
+    logger asks once a day for a while, so this clears by itself if that changes) or waiting."""
     if not enabled:
         return "off"
-    if location_settings.unsupported(_DATA):
-        return "unsupported"
-    return "ok" if has_fix else "waiting"
+    if has_fix:
+        return "ok"
+    return "unsupported" if _location_gave_up() else "waiting"
 
 def location_latest():
     """Where car location stands, and the newest fix + its age. `gated` = a dashboard password is set,

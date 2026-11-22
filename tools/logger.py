@@ -406,17 +406,26 @@ def stream_loop(conn):
 # one at start-up, and optionally one every LOC_PARKED s while parked (0 = off, the default). Runs as a
 # thread in this process: it reuses the logger's token.txt, never logs in itself, and goes quiet while
 # the login guard holds. Some cars/regions have no position in the cloud and answer 50052
-# (查询定位失败, seen on a J5 in Indonesia); the thread then goes idle until location is switched off
-# and on again in the dashboard. Cars that do have a position (a Tiggo 7 in Malaysia) also answer 50052
-# now and then, mid-drive, between good fixes, so 50052 only idles the thread when this car has never
-# produced a fix (no row in positions) and LOC_GIVE_UP reads in a row said 50052. Once a fix exists it is
-# "no fix this time" and the schedule carries on. Each fix is also checked against the last good one
-# (_loc_gate): a jump farther than the car could have driven is dropped, unless the same new place comes
-# back LOC_RECOVER times in a row. (Both behaviours are pirates-killer's, from upstream #23, who runs the
-# same model in the same region: 7b47120 and 7725354.)
+# (查询定位失败, seen on a J5 in Indonesia). Cars that do have a position (a Tiggo 7 in Malaysia) also
+# answer 50052 now and then, mid-drive, between good fixes. So 50052 only pauses the thread when this car
+# has never produced a fix (no row in positions) and LOC_GIVE_UP reads in a row said 50052; it then asks
+# once every LOC_DORMANT s (a day) for LOC_PROBES days, so a car that gains a position soon comes back
+# without a restart; if those all say 50052 too the thread closes for good (saved in loc_state, so a restart
+# doesn't ask again).
+# Once a fix exists, 50052 is "no fix this time" and the normal schedule carries on.
+# Each fix is also checked against the last good one (_loc_gate): a jump farther than the car could have
+# driven is dropped, unless the same new place comes back LOC_RECOVER times in a row.
+# The cloud sometimes sends a longitude one digit short (E 101.77 as 10.177, which is in Africa). After
+# the first fix the jump check repairs that. The very first fix has nothing to be judged against, so:
+# a short longitude is the real one / 10 and always within +-18; a first fix outside +-18 is kept at once,
+# one inside is read again LOC_CONFIRM s later, and of two readings that differ by x 10 the larger is kept
+# (the cloud loses a digit, it never adds one). If a short value is stored anyway, the next reading that is
+# exactly x 10 of it corrects it (_loc_repair_stored). See docs/LOCATION.md "How a position is checked".
 # The switch itself (location_settings.py: location.json, else creds.json's `location`) is read every
 # tick, so the dashboard turns it on and off live. The thread always runs and is idle while it is off:
-# no table, no request. The intervals and the retention below are creds.json-only, read at start-up.
+# no table, no request. Switching it off and on again is also how a car that was given up on is asked
+# again. The intervals and the retention are creds.json-only, read when the logger starts: restart the
+# logger after changing them.
 def _loc_int(key, default, lo, hi):
     """A creds.json number, tolerant of typos: a bad value falls back to the default instead of
     raising here at import, which would take telemetry down with it."""
@@ -432,12 +441,15 @@ def _loc_int(key, default, lo, hi):
     if m != n:
         print(f"location: {key}={n} is {'below the minimum' if n < lo else 'above the maximum'}, using {m}")
     return m
+
 # The car uploads its position to the cloud about every 30 s (measured on a Tiggo 7: reads 25-30 s apart
-# got the same cached fix back 12-15% of the time), so reading faster only repeats it and loads
-# CarLinko's API. A lower location_interval is raised to LOC_MIN_EVERY; parked reads have their own floor.
+# often got the same cached fix back), so reading faster only repeats it and loads CarLinko's API.
+# A lower location_interval is raised to LOC_MIN_EVERY; parked reads have their own 5-minute floor.
+# The default sits a little above the upload rate, so almost every read is a new fix (a Tiggo 7 drive
+# at 40 s: 0 repeats in 29 moving reads, against 12-15% at 25-30 s) with a quarter fewer calls than 30.
 LOC_MIN_EVERY = 30
 LOC_MIN_PARKED = 300
-LOC_EVERY  = _loc_int("location_interval", 30, LOC_MIN_EVERY, 86400)
+LOC_EVERY  = _loc_int("location_interval", 40, LOC_MIN_EVERY, 86400)
 LOC_PARKED = _loc_int("location_parked_interval", 0, 0, 7 * 86400)
 if 0 < LOC_PARKED < LOC_MIN_PARKED:
     print(f"location: location_parked_interval={LOC_PARKED} is below the minimum, using {LOC_MIN_PARKED}")
@@ -446,11 +458,17 @@ LOC_KEEP   = location_settings.keep_days(_C)      # 0 = keep forever; a negative
 LOC_TICK   = 5
 LOC_RETRY  = 60           # a failed start-up/stop fix is retried this often until one lands
 LOC_UNSUPPORTED = ("50052",)
-LOC_GIVE_UP = 3           # 50052s in a row, with no fix ever stored, before the thread goes idle
+LOC_GIVE_UP = 3           # 50052s in a row, with no fix ever stored, before the thread pauses
+LOC_DORMANT = 86400       # while paused for 50052, one read this often (a day) in case the car gains a position
+LOC_PROBES = 2            # daily reads while paused; if they all say 50052 too the thread closes for good
 LOC_VMAX_KMH = 200        # jump check: no car covers more ground than this between two fixes...
 LOC_SLACK_KM = 2.0        # ...plus this much for GPS jitter and the cloud cache's age
 LOC_REPAIR_KM = 500       # lng x 10 is only considered for a jump this big (never for a real drive near lng 0)
 LOC_RECOVER = 3           # this many rejected fixes in a row that agree with each other win (the car did move)
+LOC_SHORT_MAX = 18.0      # a longitude sent a digit short is the real one / 10, so always within +-18
+LOC_CONFIRM = 45          # s until the read that checks a first fix inside +-18 (past the ~30 s cloud refresh)
+LOC_CONFIRM_TRIES = 3     # empty check reads (50052 / no fix) before the held first fix is kept as it is
+LOC_REPAIR_ROWS = 500     # most stored rows one digit-short correction may touch
 LOC_STALE_TOKEN = ("9997", "40001", "40003", "401", "1001", "1002")
 LOC_SCHEMA = """
 CREATE TABLE IF NOT EXISTS positions (   -- only created when location is on
@@ -459,7 +477,29 @@ CREATE TABLE IF NOT EXISTS positions (   -- only created when location is on
   lng       REAL,
   moving    INTEGER                -- 1 if the car was moving when the fix was read
 );
+CREATE TABLE IF NOT EXISTS loc_state (    -- what survives a restart for a car with no cloud position
+  k TEXT PRIMARY KEY,                     -- 'probes' (daily reads done), 'paused_until', 'closed' (device_sn)
+  v TEXT
+);
 """
+
+def _loc_sn():
+    try:
+        return str(_cfg().get("device_sn") or SN or "")
+    except Exception:
+        return ""
+
+def _loc_kv(conn, key):
+    row = conn.execute("SELECT v FROM loc_state WHERE k=?", (key,)).fetchone()
+    return row[0] if row else None
+
+def _loc_kv_set(conn, **kv):
+    for k, v in kv.items():
+        if v is None:
+            conn.execute("DELETE FROM loc_state WHERE k=?", (k,))
+        else:
+            conn.execute("INSERT OR REPLACE INTO loc_state(k, v) VALUES (?, ?)", (k, str(v)))
+    conn.commit()
 
 def _loc_token():
     try:
@@ -467,31 +507,7 @@ def _loc_token():
     except Exception:
         return TOKEN
 
-# CarLinko's cloud has been seen sending a longitude with a digit lost: a Tiggo 7 CSH parked in
-# Cheras/Kajang (E 101.77) came back as 10.177414 -- the real value / 10 -- and the cloud's own
-# reverse geocode put the car in Cameroon (2026-11-19, owner confirmed where the car was). Inside the
-# "sea" region 10-18 E is impossible (it is Africa) while 100-180 E is where its cars are, so that
-# window is read as the real value x 10, and any other longitude outside the region is dropped rather
-# than drawn on the wrong continent. Regions without a known box pass through unchanged.
-LOC_REGION_LNG = {"sea": (90.0, 180.0)}
-
-def _loc_region_lng(lng, region):
-    """lng as it must be for the account's region, or None when it cannot be right there."""
-    box = LOC_REGION_LNG.get(str(region or "").lower())
-    if not box or box[0] <= lng <= box[1]:
-        return lng
-    if lng >= 10 and box[0] <= lng * 10 <= box[1]:   # a 3-digit longitude that lost its first digit
-        return lng * 10
-    return None
-
-_LOC_SAID = set()
-def _loc_once(key, msg):
-    """Say a thing about a bad fix once per run, not every 30 s. No coordinates in the message."""
-    if key not in _LOC_SAID:
-        _LOC_SAID.add(key)
-        print(msg)
-
-def _loc_fix(d, region=None):
+def _loc_fix(d):
     """(lat, lng) from the reply's data, or None for anything that isn't a plausible fix."""
     if not isinstance(d, dict):
         return None
@@ -503,14 +519,7 @@ def _loc_fix(d, region=None):
         return None
     if abs(lat) < 1e-6 and abs(lng) < 1e-6:          # 0,0 = a "no fix" placeholder
         return None
-    fixed = _loc_region_lng(lng, region)
-    if fixed is None:
-        _loc_once("outside", f"location: ignoring a fix whose longitude is outside the {region} region")
-        return None
-    if fixed != lng:
-        _loc_once("repaired", "location: CarLinko's longitude is a digit short for the "
-                  f"{region} region; reading it as 10x (its cloud drops the first digit of 3-digit longitudes)")
-    return lat, fixed
+    return lat, lng
 
 def locate():
     """One cached-position read: (lat, lng), "unsupported" (50052), or None (no fix / transient; the
@@ -519,8 +528,7 @@ def locate():
     import requests, auth
     if auth.login_status() is not None:
         return None
-    cfg = _cfg()
-    sn, tok, region = cfg.get("device_sn") or SN, _loc_token(), cfg.get("region") or "sea"
+    sn, tok = _cfg().get("device_sn") or SN, _loc_token()
     if not sn or not tok:
         return None
     try:
@@ -534,18 +542,19 @@ def locate():
         return None
     code = str(r.get("code"))
     if code == "0000":
-        return _loc_fix(r.get("data"), region)
+        return _loc_fix(r.get("data"))
     if code in LOC_UNSUPPORTED:
         return "unsupported"
     if code not in LOC_STALE_TOKEN:
         print(f"location: code {code} {str(r.get('msg'))[:80]}")
     return None
 
-def _loc_moving(conn):
+def _loc_moving(conn, now=None):
     """True when the newest frame (< 3 min old) shows speed > 0 or the odometer advanced in the
     last 3 min. Unlocked-but-parked is not motion here (unlike adaptive_loop's "awake")."""
+    now = time.time() if now is None else now
     row = conn.execute("SELECT ts, odo_guess, raw FROM telemetry ORDER BY ts DESC LIMIT 1").fetchone()
-    if not row or time.time() - row[0] >= 180:
+    if not row or now - row[0] >= 180:
         return False
     ts, odo, raw = row
     try:
@@ -563,6 +572,7 @@ def _loc_km(a, b):
     h = (math.sin((p2 - p1) / 2) ** 2
          + math.cos(p1) * math.cos(p2) * math.sin(math.radians(b[1] - a[1]) / 2) ** 2)
     return 2 * 6371.0088 * math.asin(min(1.0, math.sqrt(h)))
+
 def _loc_frame(conn, ts):
     """(odometer km, speed km/h) from the newest frame at most 3 min before ts, else (None, None)."""
     row = conn.execute("SELECT ts, odo_guess, raw FROM telemetry WHERE ts <= ? ORDER BY ts DESC LIMIT 1",
@@ -574,22 +584,24 @@ def _loc_frame(conn, ts):
     except (ValueError, TypeError):
         spd = None
     return row[1], spd
+
 def _loc_allow_km(ref, ts, odo):
     """How far the car can be from ref = (ts, lat, lng, odo) at time ts: 200 km/h for the time between
     them, but never more than the odometer says it drove when both readings exist (a car parked for a
-    week may be 3 km off, not 33,000), plus slack. A run of 50052s only adds time, so it can't cause a
+    week may be 3 km off, not 33,000), plus slack. The 50052 gaps just add time, so they can't cause a
     good fix to be dropped."""
     allow = LOC_VMAX_KMH * max(0.0, ts - ref[0]) / 3600
     if odo is not None and ref[3] is not None:
         allow = min(allow, max(0, odo - ref[3]) + 1)  # +1: the odometer counts whole km, it lags up to 1
     return allow + LOC_SLACK_KM
+
 def _loc_gate(ref, p, ts, odo):
     """Judge fix p against the last good fix ref. Returns ("ok", p), ("repaired", p') or ("drop", None).
-    A longitude one digit short (E 101.77 as 10.177) is also tried x 10 and that reading is used when it
-    fits, in any region. The x 10 reading also wins when it is 10 times closer than the raw one, so a long
+    The cloud has been seen sending a longitude one digit short (E 101.77 as 10.177, a Tiggo 7 in
+    Malaysia), so a fix is also tried with lng x 10, and that reading is used when it fits. That works
+    in any region. The x 10 reading also wins when it is 10 times closer than the raw one, so a long
     logger outage (no odometer, a huge time allowance) can't let the short value through. Only jumps over
-    LOC_REPAIR_KM qualify, so a real drive near lng 0 (London: -0.12 -> -0.012) is never "repaired".
-    _loc_fix has already repaired what the account's region makes certain; this covers the rest."""
+    LOC_REPAIR_KM qualify, so a real drive near lng 0 (London: -0.12 -> -0.012) is never "repaired"."""
     if ref is None:
         return "ok", p
     allow = _loc_allow_km(ref, ts, odo)
@@ -602,6 +614,7 @@ def _loc_gate(ref, p, ts, odo):
     if d <= allow:
         return "ok", p
     return "drop", None
+
 def _loc_purge(conn):
     """Retention. Also run at start-up with location OFF, so an old history still ages out."""
     if LOC_KEEP > 0 and conn.execute(
@@ -609,81 +622,194 @@ def _loc_purge(conn):
         conn.execute("DELETE FROM positions WHERE ts < ?", (int(time.time()) - LOC_KEEP * 86400,))
         conn.commit()
 
-def _loc_tick_action(on, blocked, running):
-    """What the location thread does this tick, given whether location is switched on, whether CarLinko
-    said 50052, and whether a capture is already running: "start", "run", "stop" or "idle". Pure, so the
-    transitions can be tested without sleeping."""
-    if on and not blocked:
-        return "run" if running else "start"
-    return "stop" if running else "idle"
+def _loc_tenfold(small, big, allow):
+    """True when big is small with its longitude x 10 (within allow km), i.e. small is the digit-short
+    reading of the same place. The cloud only ever loses a digit, so of two such readings the larger is real."""
+    if abs(small[1] * 10) > 180 or abs(big[1]) <= abs(small[1]):
+        return False
+    return _loc_km((small[0], small[1] * 10), big) <= allow
 
-class _LocCapture:
-    """One stretch of capturing: from location being switched on until it is switched off (or 50052)."""
+def _loc_store(conn, st, ts, p, moving):
+    """Keep p as the newest good fix: it becomes the reference the next one is judged against."""
+    st.misses, st.has_fix, st.rejected = 0, True, []
+    st.ref = (ts, p[0], p[1], _loc_frame(conn, ts)[0])
+    conn.execute("INSERT OR REPLACE INTO positions(ts, lat, lng, moving) VALUES (?,?,?,?)",
+                 (int(ts), p[0], p[1], 1 if moving else 0))
+    conn.commit()
+    if not moving:
+        st.want_parked = False
+
+def _loc_repair_stored(conn, st, p, ts, odo):
+    """The safety net. p failed the jump check, but it is where the stored fix would be with its longitude
+    x 10: then the stored one was digit-short (a first fix whose check read was short too). Correct it and
+    the short rows just before it, so p can be kept. Returns how many rows were corrected. Same guards as
+    the forward repair in _loc_gate: only for jumps over LOC_REPAIR_KM, and the x 10 reading must fit the
+    allowance and be 10 times closer, so real history near lng 0 is never touched."""
+    ref = st.ref
+    if ref is None or abs(ref[2] * 10) > 180:
+        return 0
+    d = _loc_km(ref[1:3], p)
+    dr = _loc_km((ref[1], ref[2] * 10), p)
+    if not (d > LOC_REPAIR_KM and dr <= _loc_allow_km(ref, ts, odo) and dr * 10 < d):
+        return 0
+    fix = []
+    for t, lat, lng in conn.execute("SELECT ts, lat, lng FROM positions WHERE ts <= ? ORDER BY ts DESC LIMIT ?",
+                                    (int(ref[0]), LOC_REPAIR_ROWS)).fetchall():
+        q = (lat, lng * 10)
+        if (abs(lng * 10) > 180 or _loc_km((lat, lng), p) <= LOC_REPAIR_KM
+                or _loc_km(q, p) > LOC_VMAX_KMH * max(0.0, ts - t) / 3600 + LOC_SLACK_KM):
+            break                                     # this row was right: the short run ends here
+        fix.append((q[1], t))
+    conn.executemany("UPDATE positions SET lng = ? WHERE ts = ?", fix)
+    conn.commit()
+    return len(fix)
+
+def _loc_confirm(conn, st, p, now, moving):
+    """The check read for a held first fix. Returns a reading still to be judged by the jump check
+    (st.ref is set by then), or None when everything was decided here."""
+    h = st.held
+    first = (h[1], h[2])
+    if not p:                                         # 50052 or no fix: try again, a few times
+        st.tries += 1
+        if st.tries < LOC_CONFIRM_TRIES:
+            return None
+        st.held = None
+        _loc_store(conn, st, h[0], first, h[4])
+        print("location: no second read to check the first position against; keeping it "
+              "(a later read corrects it if its longitude was a digit short)")
+        return None
+    st.held = None
+    if _loc_tenfold(first, p, _loc_allow_km((h[0], h[1], h[2], h[3]), now, _loc_frame(conn, now)[0])):
+        print("location: the first position's longitude was a digit short; kept the second read")
+        _loc_store(conn, st, now, p, moving)
+        return None
+    _loc_store(conn, st, h[0], first, h[4])           # the first was right; the check read goes through the jump check
+    return p
+
+class _LocState:
+    """What the location thread remembers from one tick to the next."""
     def __init__(self, conn):
-        conn.executescript(LOC_SCHEMA)            # only now: a car with location off never gets the table
-        self.last_fix, self.was_moving = 0.0, False
-        self.want_parked = True   # a parked fix is owed (start-up, or the car just stopped) until one lands
+        self.last_fix, self.last_purge, self.was_moving = 0.0, None, False
+        self.want_parked = True       # a parked fix is owed (start-up, or the car just stopped) until one lands
         # A car that has ever produced a fix supports location; its 50052s are gaps, not "unsupported".
         self.has_fix = conn.execute("SELECT 1 FROM positions LIMIT 1").fetchone() is not None
-        self.misses, self.calls = 0, 0            # 50052s in a row; locate() calls since this capture began
+        self.misses, self.calls = 0, 0        # 50052s in a row; locate() calls since start (for the 50052 log)
         row = conn.execute("SELECT ts, lat, lng FROM positions ORDER BY ts DESC LIMIT 1").fetchone()
-        self.ref = (row[0], row[1], row[2], _loc_frame(conn, row[0])[0]) if row else None   # last good fix
-        self.rejected, self.said = [], set()      # fixes that failed the jump check, in a row; one-off lines
-    def _judge(self, conn, p, now):
-        """p, or None when the jump check drops it. Says what it did, never where the car is."""
-        odo = _loc_frame(conn, now)[0]
-        verdict, q = _loc_gate(self.ref, p, now, odo)
-        if verdict == "repaired" and "repaired" not in self.said:
-            print("location: CarLinko sent a longitude one digit short; using it x 10 (it fits the last fix)")
-            self.said.add("repaired")
-        if verdict != "drop":
-            return q
-        cand = (now, p[0], p[1], odo)
-        if self.rejected and _loc_gate(self.rejected[-1], p, now, odo)[0] != "ok":
-            self.rejected = []                    # the rejects don't agree with each other: start over
-        self.rejected.append(cand)
-        if len(self.rejected) < LOC_RECOVER:
-            print(f"location: dropped a fix {_loc_km(self.ref[1:3], p):.0f} km from the last one "
-                  f"(allowed {_loc_allow_km(self.ref, now, odo):.1f} km)")
-            return None
-        print(f"location: {LOC_RECOVER} fixes in a row agree on a new place; "
-              "taking it (the car moved while no fix was read)")
-        return p
-    def step(self, conn, now):
-        """One tick. Returns "unsupported" when CarLinko has no position for this car, else None."""
-        moving = _loc_moving(conn)
-        if moving:
-            due = now - self.last_fix >= LOC_EVERY
-            self.want_parked = True
-        else:
-            due = ((self.want_parked and (self.was_moving or now - self.last_fix >= LOC_RETRY))
-                   or (LOC_PARKED and now - self.last_fix >= LOC_PARKED))
-        if due:
-            self.last_fix = now                   # first, so a failure can't turn into a 5 s retry loop
-            p = locate()
-            self.calls += 1
-            if p == "unsupported":
-                self.misses += 1
-                if not self.has_fix and self.misses >= LOC_GIVE_UP:
-                    return "unsupported"
-                if self.has_fix:                  # rare (~1 in 100+ reads); logged in full to spot a pattern
-                    spd = _loc_frame(conn, now)[1]
-                    age = f"{int(now - self.ref[0])}s" if self.ref else "?"
-                    print(f"location: no fix this time (50052): call {self.calls} since start, "
-                          f"{'?' if spd is None else spd} km/h, last fix {age} ago; still trying")
+        self.ref = (row[0], row[1], row[2], _loc_frame(conn, row[0])[0]) if row else None   # last good fix + odometer
+        self.rejected, self.said = [], set()  # fixes that failed the jump check, in a row; one-off log lines
+        self.held, self.tries = None, 0       # a first fix inside +-18 awaiting its check read: (ts, lat, lng, odo, moving)
+        self.dormant_until = None             # paused for 50052 (no position for this car): next daily check
+        self.probes, self.closed = 0, False   # daily reads done while paused; closed = given up for good
+        try:                                  # a restart must not start the asking over
+            if self.has_fix:
+                _loc_kv_set(conn, probes=None, paused_until=None, closed=None)
+            else:
+                self.probes = int(_loc_kv(conn, "probes") or 0)
+                pu = _loc_kv(conn, "paused_until")
+                self.dormant_until = float(pu) if pu else None
+                # closed for this device only: another account/car gets its three tries again
+                self.closed = _loc_kv(conn, "closed") not in (None, "") and _loc_kv(conn, "closed") == _loc_sn()
+        except (sqlite3.Error, ValueError):
+            pass
+
+def _loc_step(conn, st, now):
+    """One tick of the location thread (every LOC_TICK s). Returns False if the thread should stop
+    (only once a car with no position has been given up on: see LOC_PROBES)."""
+    if st.closed:
+        return False
+    if st.last_purge is None:
+        st.last_purge = now
+    moving = _loc_moving(conn, now)
+    if moving:
+        st.want_parked = True
+    if st.dormant_until is not None:
+        due = now >= st.dormant_until                 # paused for 50052: the daily check
+    elif st.held is not None:
+        due = now - st.last_fix >= LOC_CONFIRM        # the check read for a first fix inside +-18
+    elif moving:
+        due = now - st.last_fix >= LOC_EVERY
+    else:
+        due = ((st.want_parked and (st.was_moving or now - st.last_fix >= LOC_RETRY))
+               or (LOC_PARKED and now - st.last_fix >= LOC_PARKED))
+    if due:
+        st.last_fix = now                             # first, so a failure can't turn into a 5 s retry loop
+        p = locate()
+        st.calls += 1
+        if st.dormant_until is not None:
+            if not p or p == "unsupported":
+                st.probes += 1
+                if st.probes >= LOC_PROBES:
+                    st.closed = True
+                    _loc_kv_set(conn, probes=st.probes, paused_until=None, closed=_loc_sn() or "-")
+                    print(f"location: CarLinko still has no position for this car after {LOC_PROBES + 1} days of "
+                          "asking; location capture is closed and will not ask again, even after a restart "
+                          "(see docs/LOCATION.md to turn it back on)")
+                    return False
+                st.dormant_until = now + LOC_DORMANT
+                _loc_kv_set(conn, probes=st.probes, paused_until=st.dormant_until)
+                print("location: still no position for this car; checking again in 24 h")
                 p = None
-            if p:
-                p = self._judge(conn, p, now)
-            if p:
-                self.misses, self.has_fix, self.rejected = 0, True, []
-                self.ref = (now, p[0], p[1], _loc_frame(conn, now)[0])
-                conn.execute("INSERT OR REPLACE INTO positions(ts, lat, lng, moving) VALUES (?,?,?,?)",
-                             (int(now), p[0], p[1], 1 if moving else 0))
-                conn.commit()
-                if not moving:
-                    self.want_parked = False
-        self.was_moving = moving
-        return None
+            else:
+                st.dormant_until, st.misses, st.probes = None, 0, 0
+                _loc_kv_set(conn, probes=None, paused_until=None, closed=None)
+                print("location: CarLinko has a position for this car now; location capture is back on")
+        if p == "unsupported":
+            st.misses += 1
+            if not st.has_fix and st.misses >= LOC_GIVE_UP:
+                print("location: CarLinko has no position for this car (50052); "
+                      f"location capture is paused, checking again once a day for {LOC_PROBES} more days")
+                st.dormant_until = now + LOC_DORMANT
+                _loc_kv_set(conn, paused_until=st.dormant_until, probes=st.probes)
+                return True
+            if st.has_fix:                            # rare (~1 in 100+ reads); logged in full to spot a pattern
+                spd = _loc_frame(conn, now)[1]
+                age = f"{int(now - st.ref[0])}s" if st.ref else "?"
+                print(f"location: no fix this time (50052): call {st.calls} since start, "
+                      f"{'?' if spd is None else spd} km/h, last fix {age} ago; still trying")
+            p = None
+        if st.held is not None:
+            p = _loc_confirm(conn, st, p, now, moving)
+        elif p and st.ref is None and abs(p[1]) <= LOC_SHORT_MAX:
+            # Nothing stored to judge the very first fix against, and inside +-18 it could be a longitude
+            # sent a digit short. Read once more before keeping it (one extra call, once per install).
+            st.held, st.tries, st.has_fix = (now, p[0], p[1], _loc_frame(conn, now)[0], moving), 0, True
+            print(f"location: checking the first position with a second read in {LOC_CONFIRM}s")
+            p = None
+        if p:
+            odo = _loc_frame(conn, now)[0]
+            verdict, q = _loc_gate(st.ref, p, now, odo)
+            if verdict == "repaired" and "repaired" not in st.said:
+                print("location: CarLinko sent a longitude one digit short; using it x 10 "
+                      "(it fits the last fix)")
+                st.said.add("repaired")
+            if verdict == "drop":
+                n = _loc_repair_stored(conn, st, p, now, odo)
+                if n:
+                    print(f"location: the stored position had a longitude one digit short; corrected {n} "
+                          f"row{'' if n == 1 else 's'} and kept the new read")
+                else:
+                    cand = (now, p[0], p[1], odo)
+                    if st.rejected and _loc_gate(st.rejected[-1], p, now, odo)[0] != "ok":
+                        st.rejected = []              # the rejects don't agree with each other: start over
+                    st.rejected.append(cand)
+                    if len(st.rejected) < LOC_RECOVER:
+                        d_km, dt_s = _loc_km(st.ref[1:3], p), max(1, int(now - st.ref[0]))
+                        print(f"location: dropped a fix {d_km:.0f} km from the last one "
+                              f"(allowed {_loc_allow_km(st.ref, now, odo):.1f} km; "
+                              f"{dt_s}s after it, {d_km / dt_s * 3600:.0f} km/h implied)")
+                        p = None
+                    else:
+                        print(f"location: {LOC_RECOVER} fixes in a row agree on a new place; "
+                              "taking it (the car moved while no fix was read)")
+            else:
+                p = q
+        if p:
+            _loc_store(conn, st, now, p, moving)
+    st.was_moving = moving
+    if now - st.last_purge >= 86400:
+        _loc_purge(conn); st.last_purge = now
+    return True
+
 def _loc_say_on():
     print(f"location: on (every {LOC_EVERY}s while moving, "
           f"{str(LOC_PARKED) + 's' if LOC_PARKED else 'only on stop'} while parked, "
@@ -692,23 +818,37 @@ def _loc_say_on():
         print("location: WARNING no dashboard_password is set -- anyone who can open this dashboard "
               "can see where the car is. Keep it on LAN/Tailscale or set one.")
 
-def _loc_tick(conn, capture, now):
-    """One 5 s tick of the location thread. Returns the capture to carry into the next tick: None while
-    location is off, blocked by a 50052, or not yet started."""
-    action = _loc_tick_action(location_settings.enabled(_DATA, _cfg()),
-                              location_settings.unsupported(_DATA), capture is not None)
-    if action == "start":
-        capture = _LocCapture(conn)
-        _loc_say_on()
-    elif action == "stop":
-        capture = None
-        print("location: off")
-    elif action == "run" and capture.step(conn, now) == "unsupported":
-        location_settings.mark_unsupported(_DATA, now)
-        print("location: CarLinko has no position for this car (50052); capture is idle until "
-              "location is switched off and on again")
-        capture = None
-    return capture
+def _loc_begin(conn):
+    """Location has just been switched on (or the logger started with it on). The tables are made now and
+    not before, so a car with location off never gets them; what survived a restart (the daily checks of
+    a car with no position) is picked up by _LocState."""
+    conn.executescript(LOC_SCHEMA)
+    st = _LocState(conn)
+    _loc_say_on()
+    if st.closed:
+        print("location: closed earlier -- CarLinko has no position for this car; not asking again "
+              "(switch location off and on again to ask once more)")
+    return st
+
+def _loc_end(conn):
+    """Location has just been switched off. Forget the daily-check bookkeeping of a car with no position,
+    so switching it on again asks CarLinko afresh, as the dashboard says it will."""
+    _loc_kv_set(conn, probes=None, paused_until=None, closed=None)
+    print("location: off")
+
+def _loc_tick(conn, st, now):
+    """One LOC_TICK of the location thread. Returns the state to carry into the next tick: None while
+    location is off. A car that was closed for good keeps its (idle) state until the switch goes off."""
+    on = location_settings.enabled(_DATA, _cfg())
+    if not on:
+        if st is not None:
+            _loc_end(conn)
+        return None
+    if st is None:
+        st = _loc_begin(conn)
+    if not st.closed:
+        _loc_step(conn, st, now)
+    return st
 
 def _loc_connect():
     """The thread's own database handle (sqlite handles are not shared across threads). Retried while
@@ -727,18 +867,19 @@ def _loc_connect():
 
 def location_loop():
     conn = _loc_connect()
-    capture, last_purge, last_err, last_err_t = None, time.time(), None, 0.0
+    st, last_purge, last_err, last_err_t = None, time.time(), None, 0.0
     while True:
         now = time.time()
         try:
-            capture = _loc_tick(conn, capture, now)
-            if now - last_purge >= 86400:
+            st = _loc_tick(conn, st, now)
+            if (st is None or st.closed) and now - last_purge >= 86400:   # a running capture purges in _loc_step
                 _loc_purge(conn); last_purge = now
         except Exception as e:
             msg = repr(e)[:160]
             if msg != last_err or now - last_err_t >= 600:     # don't print the same error every 5 s
                 print("location error:", msg); last_err, last_err_t = msg, now
         time.sleep(LOC_TICK)
+
 
 def main():
     ap = argparse.ArgumentParser()
