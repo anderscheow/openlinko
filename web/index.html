@@ -1165,13 +1165,18 @@ function initTripMap(p){
 // ---- find my car (opt-in: switched on in the v2 dashboard's Location page, or creds.json `location` as the default -> the logger stores CarLinko's position) ----
 // Read-only: api/location + api/route only read what the logger stored; nothing here calls CarLinko.
 let _fcMap=null, _fcLayer=null, _fcPos=null, _fcRoute=false, _fcOn=false, _fcSince=null, _fcNext=0;
+// OSMF Tile Usage Policy (operations.osmfoundation.org/policies/tiles): browsers load the tiles
+// directly and send the page's origin as Referer; the credit stays visible on the map, linked to
+// the copyright page (data (c) OpenStreetMap contributors, ODbL), with the recommended issue link.
+const OSM_CREDIT = '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors'
+  + ' | <a href="https://www.openstreetmap.org/fixthemap" target="_blank" rel="noopener">Report a map issue</a>';
 function fcInit(){
   if(_fcMap||typeof L==='undefined') return !!_fcMap;
   _fcMap=L.map('fcMap',{zoomControl:true,attributionControl:true,scrollWheelZoom:false});
   // OSM's own tiles: Carto's free basemaps now answer every request with an "API KEY REQUIRED" tile.
   // Dark theme = the same tiles through a CSS filter (see #fcMap rule), no second provider needed.
   L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-    {maxZoom:19,attribution:'&copy; OpenStreetMap contributors'}).addTo(_fcMap);
+    {maxZoom:19,referrerPolicy:'strict-origin-when-cross-origin',attribution:OSM_CREDIT}).addTo(_fcMap);
   _fcLayer=L.layerGroup().addTo(_fcMap);
   return true;
 }

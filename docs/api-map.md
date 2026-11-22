@@ -64,33 +64,37 @@ Notes:
 
 ## Car position — `/maps/deviceLocate`
 
-`POST {api_base}/maps/deviceLocate`, signed like any other call (the signature covers the timestamp
-only, as for GETs), body `{"sn": "<DEVICE_SN>", "showAddress": 1}`. Found in the v1.14.10 app
-(`getVehiclePositioningData`). Reply: `{"code":"0000","data":{"lat":..,"lng":..,"address":..}}`.
-- It is CarLinko's **cached** last fix: repeated calls return the same value in about 0.5 s. It does not
-  wake the car, and reading it faster than the T-Box reports gives nothing new: it refreshes about every 30 s
-  (reads 25–30 s apart got the same fix back 12–15% of the time while driving on a Tiggo 7), which is why
-  the logger raises any `location_interval` under 30 to 30.
-- `showAddress` must be the integer `0` or `1` (JSON `true` answers `1000`); `GET` answers `1003`. The
-  flag reads inverted: `1` gives `address: null`, `0` gives the reverse-geocoded address (observed
-  2026-11-19, Tiggo 7 CSH).
-- `50052 查询定位失败` means the cloud holds no position for this car (seen on a J5, Indonesia: three
-  requests, then nothing). A car that **does** have a position answers it too, now and then, mid-drive,
-  between good fixes (a Tiggo 7 CSH in Malaysia, 5 in two days across two accounts; the next read 20 s later
-  always worked, so it is not a rate limit). The logger therefore treats `50052` as "no fix this time" once
-  the car has ever produced a fix, and only idles after three in a row from a car that never has.
-- **The longitude can arrive a digit short, now and then.** On a Tiggo 7 CSH in Malaysia (region `sea`) the
-  cloud sent `lng` 10.1… for a car at E 101.x, exactly the real value ÷ 10, and with `showAddress` 0 it
-  geocoded that to Cameroon. The call still answers `0000`, so nothing flags it. It is intermittent: the same
-  account sent it on 2026-11-19 (at least twice, hours apart) and sent normal 3-digit longitudes in the same
-  E 101.x band on 2026-11-20 (5 reads in a row), and another owner's identical model and region sent 351
-  clean fixes over two days. So it is not the model and not the place; whether it is the firmware, the
-  account or the cloud is not known. `tools/logger.py` has two lines of defence, and they do not conflict:
-  `_loc_fix` reads a `sea` longitude of 10–18 as × 10 and drops any other longitude outside 90–180 (certain,
-  and the only defence for a first fix with nothing to compare it with); `_loc_gate` then judges every fix
-  against the last good one — 200 km/h for the time between them, never more than the odometer moved, plus
-  slack — repairing a short longitude when × 10 fits, in any region, and dropping any other impossible jump
-  unless three rejected fixes in a row agree (the car really did move while nothing was being read).
+`POST {api_base}/maps/deviceLocate`, signed like any other call, body
+`{"sn": "<DEVICE_SN>", "showAddress": 1}`. Found in the app as `getVehiclePositioningData`. Reply:
+`{"code":"0000","data":{"lat":..,"lng":..,"address":..}}`. Used by the opt-in location feature,
+see [LOCATION.md](LOCATION.md).
+
+- It is CarLinko's **cached** last fix: it doesn't wake the car. The car uploads a new position
+  about **every 30 s** while driving (Tiggo 7 CSH, Malaysia: reads 25–30 s apart got the same fix back
+  12–15% of the time; at 40 s, none of 29). That's why `location_interval` has a 30 s floor and
+  defaults to 40 s.
+- `showAddress` must be the integer `0` or `1` (JSON `true` answers `1000`, a `GET` answers `1003`). The flag reads **inverted**: `1` gives
+  `address: null`, `0` gives the reverse-geocoded address (observed by
+  [@anderscheow](https://github.com/anderscheow) and confirmed on a second Tiggo 7, 2026-11-19).
+  OpenLinko sends `1` and doesn't use the address.
+- The telemetry blob (WS `action:6`) carries **no position**. Searched for every common integer and
+  float encoding of the coordinates; none matched. This call is the only source.
+
+| Code | Meaning | What the logger does |
+|---|---|---|
+| `0000` | Fix in `data` | First-position check or jump check, then stores it |
+| `50052` `查询定位失败` | No position this time. Either the car has none in the cloud (J5, Indonesia) or a one-off gap mid-drive on a car that has one (Tiggo 7: about 1 in 100–150 reads, the next read fine, on two different accounts, so not a rate limit) | Pauses only if the car never had a fix and 3 reads in a row say it, then asks once a day for 2 more days and closes for good (saved, survives restarts); otherwise logs and carries on |
+| `50008` `车辆不在线` | Vehicle not online (asleep, no network) | Logs the code, tries again later |
+
+- **The longitude can arrive a digit short.** On a Tiggo 7 CSH in Malaysia (region `sea`) the cloud
+  sent `lng` 10.177 for a car at E 101.77 (the real value ÷ 10), still with `0000`, and geocoded it
+  to Cameroon ([#23](https://github.com/GodrezJr2/openlinko/issues/23), @anderscheow). Seen on one
+  account; a second Tiggo 7 in the same region has had 3-digit longitudes on every fix. The logger
+  handles it in any region, with no region table: a short longitude is the real one ÷ 10, so always
+  within ±18, and a first position inside ±18 is read again before it is kept (the larger of a × 10
+  pair wins); after that, the jump check repairs a > 500 km jump whose `lng × 10` fits, and corrects a
+  stored short position when a later one is exactly × 10. See
+  [LOCATION.md → How a position is checked](LOCATION.md#how-a-position-is-checked).
 
 ## Realtime WebSocket protocol (`:4002`)
 
@@ -514,8 +518,10 @@ No `api_version` bump: the routes and fields are additive.
 
 `GET /api/location` returns `{enabled, status, gated, keep_days, lat, lng, ts, age_s, moving, since}`.
 `lat`, `lng`, `ts`, `age_s`, `moving` and `since` are null until there is a fix. `status` is `off`
-(switched off, or demo), `unsupported` (CarLinko answered `50052` for this car and the logger is idle),
-`waiting` (on, nothing recorded yet) or `ok`. `gated` is whether a dashboard password is set; `keep_days`
+(switched off, or demo), `unsupported` (CarLinko has no position for this car: `50052` on three reads in a
+a row with no fix ever stored; the logger then checks once a day, and this clears by itself if a check finds
+one), `waiting` (on, nothing recorded yet) or `ok` (there is a fix: a car that has had one supports it, its
+`50052`s are gaps). `gated` is whether a dashboard password is set; `keep_days`
 is the retention (0 = forever).
 
 `GET /api/route?from=<ts>&to=<ts>` returns `{points: [[lat, lng, ts], ...]}` for that range padded by
@@ -538,9 +544,11 @@ Where the switch lives: `location.json` (`{"enabled": true}`) in the data direct
 `location` as the default, else off. It is not in creds.json because `railway_start.sh` rewrites that file
 from `CREDS_JSON` on every boot, which would undo a toggle at the next deploy. The logger reads it every
 5 s, so a switch takes effect without a restart: off, it records nothing and creates no table. When a car
-that has never produced a fix (no row in `positions`) gets `50052` on three reads in a row, the logger writes
-`location_state.json` (`{"unsupported_at": <ts>}`) and idles; switching location on again clears it. A car
-that has had a fix never idles for a `50052`. `location_interval`, `location_parked_interval` and
+that has never produced a fix (no row in `positions`) gets `50052` on three reads in a row, the logger
+pauses and asks once a day for two more days (`loc_state` in `carlinko.db`: `probes`, `paused_until`; the
+dashboard reads it for `status`); if those say `50052` too it closes for good (`closed` = the `device_sn`),
+and a restart does not ask again. Switching location off clears that bookkeeping, so switching it on again
+asks afresh. A car that has had a fix never pauses for a `50052`. `location_interval`, `location_parked_interval` and
 `location_keep_days` stay creds.json-only and are read when the logger starts.
 
 ### Place search and chargers — `/api/geocode`, `/api/spklu` (worldwide since 2026-11-19)

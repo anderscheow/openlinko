@@ -43,5 +43,8 @@
   `POST /api/location/settings` and `POST /api/location/erase`; additive, no `api_version` bump. Off until the
   owner switches it on in the dashboard (Vehicle tab → Location) or a client calls the settings route; the
   switch is stored in `location.json`, so it takes effect without a restart and survives a Railway redeploy.
-  creds.json's `location` still works as the default. The logger repairs the longitude CarLinko sends a digit
-  short for region `sea`, and goes idle on `50052` until location is switched off and on again.
+  creds.json's `location` still works as the default. The logger checks every position (a first fix, a jump no
+  car could drive, a longitude CarLinko sends a digit short, in any region) and handles `50052` on a car that has
+  never had a fix: three reads, then one a day for two more days, then it closes; the dashboard reports
+  `status: "unsupported"` meanwhile, and switching location off and on again asks once more. Position logic is
+  pirates-killer's (upstream #25), the switch is this fork's.
