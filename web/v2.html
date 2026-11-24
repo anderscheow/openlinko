@@ -421,6 +421,8 @@
   .lochead{margin:var(--s6) 2px var(--s3);font-size:12.5px;font-weight:700;color:var(--mut);
     text-transform:uppercase;letter-spacing:.05em}
   :root[data-theme="dark"] #locMap .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9)}
+  /* touch screens: Leaflet's 30 px zoom buttons are below the 44 px touch target; a mouse keeps them small */
+  @media (pointer: coarse){ #locMap .leaflet-bar a{width:44px;height:44px;line-height:44px;font-size:22px} }
   @media (prefers-color-scheme: dark){
     :root:not([data-theme="light"]) #locMap .leaflet-tile-pane{filter:invert(1) hue-rotate(180deg) brightness(.92) contrast(.9)}
   }
@@ -2659,7 +2661,7 @@ function locShowCar(reset){
   if(!LOCV.map || LOCV.route) return;
   if(back) back.hidden = true;
   LOCV.layer.clearLayers();
-  L.marker([d.lat, d.lng], {icon: locPin('var(--blue)', '\u{1F697}')}).addTo(LOCV.layer);
+  L.marker([d.lat, d.lng], {interactive: false, keyboard: false, icon: locPin('var(--blue)', '\u{1F697}')}).addTo(LOCV.layer);
   LOCV.map.setView([d.lat, d.lng], 16, {animate: false});
 }
 async function locRoute(o){
@@ -2669,10 +2671,10 @@ async function locRoute(o){
   LOCV.route = o; LOCV.layer.clearLayers();
   const line = pts.map(p => [p[0], p[1]]);
   const col = getComputedStyle(document.documentElement).getPropertyValue('--acc').trim() || '#2d8f5f';
-  L.polyline(line, {color: col, weight: 7, opacity: .22, lineJoin: 'round', lineCap: 'round'}).addTo(LOCV.layer);
-  L.polyline(line, {color: col, weight: 3.5, opacity: .95, lineJoin: 'round', lineCap: 'round'}).addTo(LOCV.layer);
-  L.marker(line[0], {icon: locPin('var(--blue)', 'A')}).addTo(LOCV.layer);
-  L.marker(line[line.length - 1], {icon: locPin(col, 'B')}).addTo(LOCV.layer);
+  L.polyline(line, {interactive: false, color: col, weight: 7, opacity: .22, lineJoin: 'round', lineCap: 'round'}).addTo(LOCV.layer);
+  L.polyline(line, {interactive: false, color: col, weight: 3.5, opacity: .95, lineJoin: 'round', lineCap: 'round'}).addTo(LOCV.layer);
+  L.marker(line[0], {interactive: false, keyboard: false, icon: locPin('var(--blue)', 'A')}).addTo(LOCV.layer);
+  L.marker(line[line.length - 1], {interactive: false, keyboard: false, icon: locPin(col, 'B')}).addTo(LOCV.layer);
   LOCV.map.fitBounds(L.latLngBounds(line).pad(0.12), {animate: false});
   $('locCap').textContent = 'Route · ' + o.day + ' · ' + o.from + (o.to !== o.from ? '–' + o.to : '') + ' · ' + o.km + ' km';
   $('locBack').hidden = false;
