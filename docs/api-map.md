@@ -524,9 +524,15 @@ one), `waiting` (on, nothing recorded yet) or `ok` (there is a fix: a car that h
 `50052`s are gaps). `gated` is whether a dashboard password is set; `keep_days`
 is the retention (0 = forever).
 
+`moving` is how the car was when that fix was read. If the fix read as the car stopped never landed, the
+newest fix can be an old moving one: both web UIs and the Voltmoss app treat `moving` with an `age_s` over
+300 as stale and show only how long ago it was seen. After the car changes (`device_sn`, the logger's
+`loc_state` `sn_since`), the previous car's fixes are not returned here until the new car has one of its own
+(`status` is then `waiting`); they still count in `since`, so the old trips keep their routes.
+
 `GET /api/route?from=<ts>&to=<ts>` returns `{points: [[lat, lng, ts], ...]}` for that range padded by
-300 s, at most 3 days and 20000 points; a reversed or oversized range gives `{points: []}` and a
-non-integer `from`/`to` gives 400.
+300 s, at most 3 days; a route of more than 2000 points is thinned evenly (first and last kept). A
+reversed or oversized range gives `{points: []}` and a non-integer `from`/`to` gives 400.
 
 `POST /api/location/settings` with `{"enabled": true|false, "allow_open": true}` (`allow_open` is optional)
 switches it. It answers 200 `{"ok": true, ...}` plus every field `GET /api/location` returns, so a client
