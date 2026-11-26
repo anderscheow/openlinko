@@ -36,7 +36,7 @@ Notes:
 | GET | `/pub/timestamp` | Server time | No auth. `data` = epoch ms. |
 | GET | `/pub/checkAppUpdate?platform=2&type=1&version=1.12.0` | App update check | |
 | GET | `/user/info` | User profile | id 88504, email, nickname Jay, areaCode IDN |
-| GET | `/user/vehicle` | **Vehicle list + full config** | VIN, model, deviceSn, control config, TPMS formulas, images. Also `brand` (`OMODA\|JAECOO`), `modelId`, `oldModel` (platform code, e.g. `T13J BEV`), `year`, `areaCode`. `vehicleImgConfig` is a **JSON string** holding `{Front, Side, Top}` CDN URLs for this exact car, and `vehicleImgConfigs` repeats them per `vehicleColor` — so the correct render is available for any CarLinko car, no bundled art needed |
+| GET | `/user/vehicle` | **Vehicle list + full config** | VIN, model, deviceSn, control config, TPMS formulas, images. Also `brand` (`OMODA\|JAECOO`), `modelId`, `oldModel` (platform code, e.g. `T13J BEV`), `year`, `areaCode`. `vehicleImgConfig` is a **JSON string** holding `{Front, Side, Top}` CDN URLs for this exact car, and `vehicleImgConfigs` repeats them per `vehicleColor` (a six-digit hex such as `F8F8F8`, no `#`; seen on a white J5, one entry) — so the correct render is available for any CarLinko car, no bundled art needed. The owner's colour is the entry that shares a render with `vehicleImgConfig` |
 | GET | `/user/vehicle/terminal/{vehicleId}` | Terminal feature flags | |
 | GET | `/user/device/manage/terminalNoticeConfig/{vehicleId}` | Alert toggles | lowVoltage, illegalOpened, forgetToLock, targetSoc=100... |
 | PUT | `/user/jPush/{regId}` | Register push id | |
@@ -508,6 +508,21 @@ and is `null` in demo. `POST /api/relogin` (JSON body, dashboard session require
 guarded login attempt on the owner's behalf — it skips the backoff and a block but still counts
 against the hourly cap — and answers `{ok, error, login_guard}`. Neither has a capability ID:
 a client tells by the field being present and by the route answering.
+
+### `vehicle.color` (since 2026-11-26)
+
+`/api/summary` → `vehicle` carries `color`: the paint colour CarLinko records for the owner's car as
+`"#RRGGBB"` (upper case), or `null` when it is not known. Voltmoss draws its 3D car in it until the owner
+picks another. Additive: `api_version` stays 2 and there is no capability ID, so a client tells by the
+field being a string (absent and `null` both mean unknown, and the client falls back to what it did before).
+
+Where it comes from: `tools/vehicle_paint.py` reads `/user/vehicle`. One listed `vehicleImgConfigs` entry
+is the car's; several are told apart by the render they share with `vehicleImgConfig`; several with no
+match is `null`, never the first one. It is captured with the render (`setup.py`, a web login) and
+**re-read by `POST /api/photorefresh`**, which is how a server that was set up before this existed learns
+it without a re-login; until then it serves `null`. `color` in `creds.json` → `vehicle` is validated on
+every read (six hex digits), so a hand-edited value cannot reach a client. The demo car is white (`#F8F8F8`).
+`tools/vehicle_paint_selftest.py` pins the selection rules, `status_selftest.py` the field on the wire.
 
 ---
 
