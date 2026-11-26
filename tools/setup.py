@@ -217,6 +217,11 @@ def main():
             "model": v.get("model") or "EV",
             "vin": v.get("vin") or "—",
         }
+        import vehicle_paint  # the colour CarLinko records for this car, for the app's 3D car
+        colour = vehicle_paint.paint(v)
+        if colour:
+            c["vehicle"]["color"] = colour
+            say(f"  found your car's colour from CarLinko ({colour})")
         # CarLinko hosts a render of YOUR car (right model, right colour). Keep the front view so
         # the dashboard shows your actual car instead of the bundled J5. Server caches it locally.
         try:

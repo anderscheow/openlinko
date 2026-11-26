@@ -9,6 +9,7 @@ import hmac, hashlib, base64, secrets, re
 from bisect import bisect_left, bisect_right
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import known_cars          # per-model constants the telemetry never carries (pack size, tyre scale)
+import vehicle_paint       # the owner's paint colour, out of CarLinko's /user/vehicle object
 import log_setup
 import maintenance
 import maintenance_records as maint
@@ -158,7 +159,8 @@ def _vehicle():
     run or a restored creds.json shows up without a restart. The client hides plate+VIN by
     default (eye-toggle reveals). Falls back to generic labels so the app still runs unconfigured."""
     v = _creds().get("vehicle") or {}
-    return {"plate": v.get("plate") or "—", "model": v.get("model") or "EV", "vin": v.get("vin") or "—"}
+    return {"plate": v.get("plate") or "—", "model": v.get("model") or "EV", "vin": v.get("vin") or "—",
+            "color": vehicle_paint.hex_colour(v.get("color"))}
 
 # CarLinko hosts a render of the exact car (model + colour) on its own CDN; setup.py saves the URL.
 # We proxy it through /car-photo and cache it on disk rather than pointing the browser at the
@@ -221,6 +223,9 @@ def web_login(email, password, region="sea", gmaps_key=None, dashboard_password=
         c["vehicle_id"] = str(v["vehicleId"]); c["device_sn"] = str(v.get("deviceId") or "")
         c["vehicle"] = {"plate": v.get("licenseNumber") or "—", "model": v.get("model") or "EV",
                         "vin": v.get("vin") or "—"}
+        colour = vehicle_paint.paint(v)
+        if colour:
+            c["vehicle"]["color"] = colour                # the 3D car in the app is drawn in it
         img = _vehicle_img_url(v)
         if img and img != _vehicle_img():
             c["vehicle"]["img"] = img                     # web login now captures the render too
@@ -1700,7 +1705,8 @@ def demo_summary():
     ]
     out = {
         "demo": True,
-        "vehicle": {"plate": "B 1234 DEMO", "model": "Jaecoo J5 EV", "vin": "DEMOVIN00000J5EV"},
+        "vehicle": {"plate": "B 1234 DEMO", "model": "Jaecoo J5 EV", "vin": "DEMOVIN00000J5EV",
+                    "color": "#F8F8F8"},
         "online": True, "battery": 72, "range_km": 318, "odometer": 8421, "volt12": 13.6,
         "unlocked": False, "speed": None, "moving": False, "avg_speed": 41,
         "doors": 0, "trunk_open": False, "windows": 0, "sunroof_open": False,
@@ -3955,7 +3961,12 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, json.dumps({"ok": False,
                                                 "error": "no vehicleImgConfig from CarLinko"}).encode(),
                                "application/json"); return
-                c = _creds(); c.setdefault("vehicle", {})["img"] = img
+                c = _creds(); veh = c.setdefault("vehicle", {}); veh["img"] = img
+                colour = vehicle_paint.paint(v)
+                if colour:
+                    veh["color"] = colour
+                else:
+                    veh.pop("color", None)                 # unknown now is unknown, not the old car's
                 cpath = os.path.join(_DATA, "creds.json")
                 json.dump(c, open(cpath, "w"), indent=2)
                 try: os.chmod(cpath, 0o600)

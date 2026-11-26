@@ -70,15 +70,21 @@ class StatusTest(unittest.TestCase):
         self.addCleanup(db_patch.stop)
         server._ensure_db()
         _, before = self.get("/api/summary")
-        self.assertEqual(before["vehicle"], {"plate": "—", "model": "EV", "vin": "—"})
+        self.assertEqual(before["vehicle"], {"plate": "—", "model": "EV", "vin": "—", "color": None})
         self.assertIsNone(before["car_image"])
 
         vehicle = {"plate": "WXY 1234", "model": "TIGGO 7 CSH", "vin": "LVTDB21B0RD000001"}
         with open(os.path.join(self.data.name, "creds.json"), "w") as f:
             json.dump({"vehicle": dict(vehicle, img="https://example.invalid/front.png")}, f)
         _, after = self.get("/api/summary")
-        self.assertEqual(after["vehicle"], vehicle)
+        self.assertEqual(after["vehicle"], dict(vehicle, color=None))
         self.assertEqual(after["car_image"], "/car-photo")
+
+        # The colour CarLinko records for the car rides along once it has been captured.
+        with open(os.path.join(self.data.name, "creds.json"), "w") as f:
+            json.dump({"vehicle": dict(vehicle, color="#2E7D4F")}, f)
+        _, painted = self.get("/api/summary")
+        self.assertEqual(painted["vehicle"], dict(vehicle, color="#2E7D4F"))
 
     def test_demo_claims_only_implemented_maintenance_capabilities(self):
         with patch.object(server, "DEMO", True):
