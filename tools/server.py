@@ -3057,8 +3057,10 @@ def _positions(sql, args, fallback=None):
 
 def _location_gave_up():
     """True while the logger has paused, or closed for good, because CarLinko answers 50052 for this car and
-    it has never had a fix: the `loc_state` rows the logger keeps for its daily checks (see logger.py)."""
-    return bool(_positions("SELECT 1 FROM loc_state WHERE k IN ('paused_until', 'closed') LIMIT 1", ()))
+    it has never had a fix: the `loc_state` rows the logger keeps for its daily checks (see logger.py).
+    'closed' holds the device_sn it was decided for, so after a car swap ('sn' moved on) it is not this car's."""
+    return bool(_positions("SELECT 1 FROM loc_state WHERE k = 'paused_until' OR (k = 'closed' AND "
+                           "v = coalesce((SELECT v FROM loc_state WHERE k = 'sn'), v)) LIMIT 1", ()))
 
 def _location_status(enabled, has_fix):
     """Why there is, or is not, a pin: off (switched off, or demo), ok (there is a fix; a car that has had

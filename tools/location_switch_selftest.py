@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Checks for the dashboard switch that sits on top of the opt-in car location feature (#23): the switch's
 file, the two routes that flip and erase, the status the dashboard reports, and the location thread following
-the switch live. The position checks themselves (jump check, first position, digit-short repairs, 50052) are
+the switch live. The position checks themselves (jump check, first position, shifted-decimal repairs, 50052) are
 tools/location_selftest.py, which is upstream's. Nothing here touches the network or the owner's real data.
 
     python3 tools/location_switch_selftest.py
@@ -34,6 +34,10 @@ import server
 
 
 
+
+# A first position inside lat +-9 or lng +-18 is read again before it is kept (a shifted decimal point
+# lands there), so the logger's fixtures sit outside both bands and are kept on the first read.
+FIX = (13.7563, 100.5018)
 
 class ServerHarness(unittest.TestCase):
     """A dashboard on a throwaway data dir; no tests of its own."""
@@ -191,6 +195,16 @@ class SwitchTest(ServerHarness):
         self.pause("closed", "SN1")
         self.assertEqual(self.get("/api/location")[1]["status"], "unsupported")
 
+    def test_a_closed_car_does_not_follow_a_swap(self):
+        """The logger closes per car ('closed' = that car's device_sn) and a swap gives the new car its own
+        tries ('sn' moves on), so the new car is waiting, not unsupported, until its own checks say so."""
+        self.creds(location=True)
+        self.pause("closed", "SN1")
+        self.pause("sn", "SN1")
+        self.assertEqual(self.get("/api/location")[1]["status"], "unsupported")
+        self.pause("sn", "SN2")
+        self.assertEqual(self.get("/api/location")[1]["status"], "waiting")
+
     def test_both_routes_need_a_session_when_gated(self):
         server.set_dashboard_password("test-password")
         sid = "sid=" + server.make_session()
@@ -271,7 +285,7 @@ class LoggerSwitchTest(unittest.TestCase):
             p = patch.object(logger, name, value)
             p.start()
             self.addCleanup(p.stop)
-        self.locate = MagicMock(return_value=(3.139, 101.6869))
+        self.locate = MagicMock(return_value=FIX)
         p = patch.object(logger, "locate", self.locate)
         p.start()
         self.addCleanup(p.stop)
@@ -290,7 +304,9 @@ class LoggerSwitchTest(unittest.TestCase):
         return bool(self.conn.execute("select 1 from sqlite_master where name=?", (name,)).fetchone())
 
     def state(self):
-        return dict(self.conn.execute("select k, v from loc_state").fetchall())
+        """The daily-check bookkeeping. 'sn' / 'sn_since' (which car the stored rows are from) are left out:
+        they are not part of what the switch forgets."""
+        return dict(self.conn.execute("select k, v from loc_state where k not in ('sn', 'sn_since')").fetchall())
 
     def stored(self):
         return self.conn.execute("select count(*) from positions").fetchone()[0]
@@ -360,7 +376,7 @@ class LoggerSwitchTest(unittest.TestCase):
         location_settings.set_enabled(self.d, False)
         st = self.tick(st)
         self.assertEqual(self.state(), {})                                       # forgotten when it goes off
-        self.locate.return_value = (3.139, 101.6869)
+        self.locate.return_value = FIX
         location_settings.set_enabled(self.d, True)
         st = self.tick(st)
         self.assertEqual(self.locate.call_count, 4)                              # asked at once, not in a day
@@ -391,7 +407,7 @@ class LoggerSwitchTest(unittest.TestCase):
         st = self.tick(st)
         self.assertIsNone(st)
         self.assertEqual(self.state(), {})
-        self.locate.return_value = (3.139, 101.6869)
+        self.locate.return_value = FIX
         location_settings.set_enabled(self.d, True)
         st = self.tick(st)
         self.assertEqual(self.locate.call_count, calls + 1)                      # asked again
