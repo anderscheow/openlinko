@@ -16,6 +16,16 @@ REFRESH = 10 * 60       # the "Updated" stamp and the stale time are refreshed a
 # Remote only: at most one routine update every two minutes. A start or an end goes at once.
 # The app polls every 5 s and needs no such floor; a push has a budget.
 UPDATE_GAP = 2 * 60
+# A DC charge moves a percent about every minute, so two-minute steps read as a frozen activity:
+# one a minute there. 60 updates an hour plus the start and the end stay under the relay's
+# MAX_ACTIVITY_PER_HOUR (90), which would otherwise refuse the end. The relay sends these at
+# priority 10 (immediate) where an AC update goes at 5 (whenever iOS likes).
+UPDATE_GAP_DC = 60
+
+
+def update_gap(mode):
+    """The floor between two routine updates for a charge in this mode ("ac", "dc" or None)."""
+    return UPDATE_GAP_DC if mode == "dc" else UPDATE_GAP
 # How far the session's last reading may sit from the battery and still be the charge that just
 # ended (chargeOutcomeSocSlack): the session is the dashboard's latest, and a charge it has not
 # recorded yet must not be shown with the previous one's numbers.
@@ -144,6 +154,6 @@ def plan(memory, snapshot, ts, target):
         nxt = content(snapshot, ts, target, phase=ended_phase(snapshot, target))
         return "end", nxt, {"shown": nxt, "sent_at": int(ts)}
     nxt = content(snapshot, ts, target)
-    if not changed(shown, nxt) or ts - memory.get("sent_at", 0) < UPDATE_GAP:
+    if not changed(shown, nxt) or ts - memory.get("sent_at", 0) < update_gap(nxt["mode"]):
         return None, None, memory
     return "update", nxt, {"shown": nxt, "sent_at": int(ts)}

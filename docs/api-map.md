@@ -418,7 +418,8 @@ lists `push_charge_activity`: `true`, and nothing else is accepted. While it is
 present the dispatcher plans the phone's charging
 Live Activity from every fresh frame -- start when a charge begins, an update
 when the battery, the finish estimate, the rate or the connector changes (at
-most one every two minutes, at least one every ten), and an end with the
+most one every two minutes, one a minute on a DC charge, at least one every
+ten), and an end with the
 outcome (`complete` when the car says so or the battery reached the
 charge-target rule's threshold, `stopped` otherwise). It posts the activity's
 content to the relay's `POST /v1/installations/{id}/activity`; the shape is the

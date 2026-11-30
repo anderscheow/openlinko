@@ -363,6 +363,24 @@ class ChargeActivityPlanTest(unittest.TestCase):
         same = self.charging(charge_elapsed_min=6, charge_remaining_min=140)
         self.assertIsNone(activity.plan(memory, same, 1000 + 2 * activity.UPDATE_GAP, 80)[0])
 
+    def test_a_dc_charge_is_pushed_every_minute_and_an_ac_one_every_two(self):
+        """DC moves a percent about every minute: two-minute steps read as a frozen activity.
+        Sixty updates an hour plus the start and the end stay under the relay's 90."""
+        self.assertEqual((activity.update_gap("ac"), activity.update_gap(None)),
+                         (activity.UPDATE_GAP, activity.UPDATE_GAP))
+        self.assertLess(activity.update_gap("dc"), activity.UPDATE_GAP)
+        self.assertLessEqual(3600 // activity.update_gap("dc") + 2, 90)
+        dc = self.charging(charge_mode="dc", charge_rate_kw=58.0, charge_elapsed_min=10,
+                           charge_remaining_min=30, battery=40)
+        _, _, memory = activity.plan({}, dc, 1000, 80)
+        up = self.charging(charge_mode="dc", charge_rate_kw=58.0, charge_elapsed_min=11,
+                           charge_remaining_min=29, battery=41)
+        self.assertIsNone(activity.plan(memory, up, 1000 + activity.update_gap("dc") - 1, 80)[0])
+        self.assertEqual(activity.plan(memory, up, 1000 + activity.update_gap("dc"), 80)[0], "update")
+        ac = self.charging(battery=41, charge_elapsed_min=11)
+        _, _, memory = activity.plan({}, self.charging(charge_elapsed_min=10), 1000, 80)
+        self.assertIsNone(activity.plan(memory, ac, 1000 + activity.update_gap("dc"), 80)[0])
+
     def test_the_end_reads_complete_or_stopped_like_the_alerts(self):
         _, _, memory = activity.plan({}, self.charging(), 1000, 80)
         done = snapshot(battery=80, charge_state=2)
