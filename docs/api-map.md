@@ -438,8 +438,12 @@ days before it (the 12V watch's span; no charge still in progress started
 earlier), not by recomputing `summary()` over the whole history. It derives
 moving, charging, tyre and 12V state through the same helpers `summary()` uses,
 so the two cannot disagree about an alert condition. A relay send that is slow
-cannot leave two dispatchers running: the lease is renewed before every frame
-and every send, and a worker that finds it taken stops.
+cannot leave two dispatchers running: the lease is checked before every frame
+and every send (and renewed once 10 of its 15 seconds are gone, longer than a
+send's 8 s timeout), and a worker that finds it taken stops. The dispatcher
+keeps one connection to `push_alerts.db`, which is in WAL mode, for its whole
+life: reopening it every tick made SQLite create and delete its sidecar files
+every 2 s, which a Railway volume reported as growing by ~0.4 GB a day.
 
 A phone revokes its binding at the relay, which it can always reach, when it
 signs out, switches server, or turns alerts or notifications off. The next event

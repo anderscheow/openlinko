@@ -126,6 +126,13 @@ def _connect(db):
     for suffix in ("-journal", "-wal", "-shm"):
         _restrict(db + suffix)
     conn = sqlite3.connect(db, timeout=5)
+    # WAL, as the dashboard's own database (server.db_connect) already is: the dispatcher holds
+    # one connection, and in rollback-journal mode every commit would create and delete a
+    # -journal file. The mode is stored in the file, so this is a no-op once set.
+    try:
+        conn.execute("PRAGMA journal_mode=WAL")
+    except sqlite3.OperationalError:
+        pass  # briefly locked by another process; the mode is set on a later connection
     conn.execute("""CREATE TABLE IF NOT EXISTS push_installations (
         installation_id TEXT PRIMARY KEY,
         sender_secret TEXT NOT NULL,

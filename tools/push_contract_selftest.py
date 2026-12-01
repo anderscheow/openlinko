@@ -171,18 +171,21 @@ class PushContractTest(unittest.TestCase):
         self.assertEqual(self.request("DELETE", path, cookie=cookie)[0], 200)
         self.assertEqual(self.request("GET", "/api/push/status", cookie=cookie)[1]["registered_count"], 0)
 
-    def test_database_and_active_journal_are_private(self):
+    def test_database_and_active_wal_are_private(self):
         db = server.PUSH_DB
         push.put(db, push.validate(INSTALLATION, BODY))
         self.assertEqual(stat.S_IMODE(os.stat(db).st_mode), 0o600)
         conn = sqlite3.connect(db)
         try:
+            # The registration store is in WAL mode, so the committed secret sits in -wal until a
+            # checkpoint: that file and its -shm must be as private as the database.
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
             conn.execute("UPDATE push_installations SET sender_secret=? WHERE installation_id=?",
                          ("b" * 64, INSTALLATION))
-            journal = db + "-journal"
-            self.assertTrue(os.path.exists(journal))
-            self.assertEqual(stat.S_IMODE(os.stat(journal).st_mode), 0o600)
-            conn.rollback()
+            conn.commit()
+            for suffix in ("-wal", "-shm"):
+                self.assertTrue(os.path.exists(db + suffix))
+                self.assertEqual(stat.S_IMODE(os.stat(db + suffix).st_mode), 0o600)
         finally:
             conn.close()
         os.chmod(db, 0o644)

@@ -30,6 +30,10 @@ EVENT_TTL = 15 * 60
 ACTIVITY_TTL = 10 * 60
 FRAME_MAX_AGE = 120
 LEASE_SECONDS = 15
+# The lease is renewed only once this little of it is left. Above the relay's 8 s send timeout, so
+# a send started on an unrenewed lease cannot outlive it; below LEASE_SECONDS, so an idle worker
+# writes once every few ticks instead of three times a tick.
+LEASE_RENEW_BELOW = 10
 LOG = logging.getLogger("carlinko.push_dispatcher")
 
 
@@ -233,18 +237,44 @@ class Dispatcher:
         self.summary_reader = summary_reader or TelemetryWindow(telemetry_db).read
         self.now = now
         self.owner = owner or uuid.uuid4().hex
+        self._conn = None
+
+    def _push(self):
+        """The one connection to push_alerts.db, opened on first use and kept for the process.
+
+        Opening a connection per statement made SQLite create and delete its sidecar files
+        (-journal, or -wal and -shm in WAL mode) every 2 s tick. On the Railway volume that churn
+        grew the volume's reported usage by ~0.4 GB a day while the files held 80 MB. A held
+        connection keeps the WAL open, so nothing is created or deleted between ticks."""
+        if self._conn is None:
+            self._conn = _connection(self.push_db)
+        return self._conn
+
+    def close(self):
+        """Drop the held connection; the next use reopens it. Called after a failed tick, so a
+        connection left in a bad state is not reused."""
+        conn, self._conn = self._conn, None
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass  # already failing; the next use opens a fresh connection regardless
 
     def _lease(self, now):
         """Take or renew the singleton lease; False when another live worker holds it.
 
-        Renewed before every frame and every relay send, so a slow send cannot let the lease
-        lapse unnoticed: a worker that finds it taken stops, and the new owner carries on."""
-        with closing(_connection(self.push_db)) as conn, conn:
+        Checked before every frame and every relay send, so a slow send cannot let the lease
+        lapse unnoticed: a worker that finds it taken stops, and the new owner carries on. It is
+        only written when LEASE_RENEW_BELOW or less is left (or when the clock has run backwards
+        past a full lease), so the check itself costs a read, not a commit."""
+        with self._push() as conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("""SELECT owner,lease_until FROM push_dispatcher_state
                 WHERE singleton=1""").fetchone()
             if row[1] > now and row[0] != self.owner:
                 return False
+            if row[0] == self.owner and LEASE_RENEW_BELOW < row[1] - now <= LEASE_SECONDS:
+                return True
             conn.execute("""UPDATE push_dispatcher_state SET owner=?,lease_until=?,heartbeat_at=?
                 WHERE singleton=1""", (self.owner, now + LEASE_SECONDS, now))
         return True
@@ -263,14 +293,13 @@ class Dispatcher:
         now = int(self.now())
         if not self._lease(now):
             return False
-        with closing(_connection(self.push_db)) as conn:
-            cursor = conn.execute("""SELECT cursor_ts,cursor_digest
-                FROM push_dispatcher_state WHERE singleton=1""").fetchone()
+        cursor = self._push().execute("""SELECT cursor_ts,cursor_digest
+            FROM push_dispatcher_state WHERE singleton=1""").fetchone()
         if cursor[0] == 0:
             # An established dashboard may have years of telemetry. Old frames
             # are never notification evidence; start at the fresh window.
             cutoff = now - FRAME_MAX_AGE - 1
-            with closing(_connection(self.push_db)) as conn, conn:
+            with self._push() as conn:
                 conn.execute("""UPDATE push_dispatcher_state SET cursor_ts=?
                     WHERE singleton=1 AND cursor_ts=0""", (cutoff,))
                 cursor = conn.execute("""SELECT cursor_ts,cursor_digest
@@ -294,7 +323,7 @@ class Dispatcher:
         if snapshot and (type(snapshot["battery"]) is not int or
                          not 0 <= snapshot["battery"] <= 100):
             snapshot = None
-        with closing(_connection(self.push_db)) as conn, conn:
+        with self._push() as conn:
             conn.execute("BEGIN IMMEDIATE")
             cursor = conn.execute("""SELECT cursor_ts,cursor_digest FROM push_dispatcher_state
                 WHERE singleton=1""").fetchone()
@@ -417,7 +446,7 @@ class Dispatcher:
             now = int(self.now())
             if not self._lease(now):
                 return
-            with closing(_connection(self.push_db)) as conn, conn:
+            with self._push() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("""SELECT o.installation_id,o.event_id,o.event,o.content_json,
                     o.alert_minute,o.occurred_at,o.expires_at,o.attempts,
@@ -444,7 +473,7 @@ class Dispatcher:
                 code = self.relay.send_activity(installation_id, secret, activity)
             except (OSError, TimeoutError, urllib.error.URLError):
                 code = 503
-            with closing(_connection(self.push_db)) as conn, conn:
+            with self._push() as conn:
                 # Keyed on the event as well: a newer state may have replaced this one mid-send.
                 key = (installation_id, event_id)
                 if code == 202:
@@ -484,7 +513,7 @@ class Dispatcher:
             now = int(self.now())
             if not self._lease(now):
                 return  # another worker took over while a send was slow; it drains now
-            with closing(_connection(self.push_db)) as conn, conn:
+            with self._push() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute("""SELECT o.event_id,o.installation_id,o.kind,o.value,
                     o.occurred_at,o.expires_at,o.attempts,i.sender_secret
@@ -507,7 +536,7 @@ class Dispatcher:
                 code = self.relay.send(installation_id, secret, event)
             except (OSError, TimeoutError, urllib.error.URLError):
                 code = 503
-            with closing(_connection(self.push_db)) as conn, conn:
+            with self._push() as conn:
                 if code == 202:
                     conn.execute("UPDATE push_outbox SET state='sent' WHERE event_id=?",
                                  (event_id,))
@@ -542,6 +571,7 @@ def main():
         except (OSError, sqlite3.Error, ValueError, KeyError, TypeError) as error:
             # Never log telemetry, per-device secrets, or exception text.
             LOG.warning("dispatcher tick failed: %s", type(error).__name__)
+            dispatcher.close()
         time.sleep(2)
 
 

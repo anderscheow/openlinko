@@ -467,10 +467,16 @@ class DispatcherTest(unittest.TestCase):
                        "volt12": 12.6, "odometer": 12000}
         self.snapshots = {}
         self.relay = FakeRelay()
-        self.worker = dispatch.Dispatcher(
-            self.telemetry, self.push, self.relay,
-            summary_reader=self.reader, now=lambda: self.now,
-            owner="owner-one")
+        self.worker = self.dispatcher("owner-one")
+
+    def dispatcher(self, owner):
+        """A worker on this test's databases; its held connection is closed on cleanup, before the
+        temporary directory goes (cleanups run last-in, first-out)."""
+        worker = dispatch.Dispatcher(self.telemetry, self.push, self.relay,
+                                     summary_reader=self.reader, now=lambda: self.now,
+                                     owner=owner)
+        self.addCleanup(worker.close)
+        return worker
 
     def reader(self, ts, dt, raw, now):
         return self.snapshots[ts]
@@ -516,11 +522,77 @@ class DispatcherTest(unittest.TestCase):
         self.row(self.now - 300, "old", battery=15)
         self.worker.run_once()
         self.assertEqual(self.relay.sent, [])
-        other = dispatch.Dispatcher(self.telemetry, self.push, self.relay,
-                                    summary_reader=self.reader,
-                                    now=lambda: self.now, owner="owner-two")
+        other = self.dispatcher("owner-two")
         self.assertFalse(other.run_once())
         self.assertTrue(dispatch.healthy(self.push, now=self.now))
+
+    def state(self):
+        with closing(registrations._connect(self.push)) as conn:
+            return conn.execute("""SELECT owner,lease_until,heartbeat_at
+                FROM push_dispatcher_state""").fetchone()
+
+    def test_one_connection_is_held_so_no_sidecar_file_comes_and_goes(self):
+        self.row(self.now - 10, "aaa", battery=25)
+        self.worker.run_once()
+        held = self.worker._conn
+        self.assertIsNotNone(held)
+        with closing(sqlite3.connect(self.push)) as conn:
+            self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        for _ in range(3):
+            self.now += 2
+            self.worker.run_once()
+            self.assertIs(self.worker._conn, held)
+            # A WAL held open stays on disk; a per-statement connection deletes it on close.
+            self.assertTrue(os.path.exists(self.push + "-wal"))
+            self.assertFalse(os.path.exists(self.push + "-journal"))
+
+    def test_close_reopens_the_connection_on_the_next_tick(self):
+        self.row(self.now - 10, "aaa", battery=25)
+        self.worker.run_once()
+        self.worker.close()
+        self.assertIsNone(self.worker._conn)
+        self.worker.close()  # closing twice is fine
+        self.assertTrue(self.worker.run_once())
+        self.assertIsNotNone(self.worker._conn)
+
+    def test_lease_is_written_only_when_it_runs_low(self):
+        self.row(self.now - 10, "aaa", battery=25)
+        self.worker.run_once()
+        owner, lease_until, heartbeat = self.state()
+        self.assertEqual((owner, lease_until, heartbeat),
+                         ("owner-one", self.now + dispatch.LEASE_SECONDS, self.now))
+        start = self.now
+        # Ticks while more than LEASE_RENEW_BELOW is left only read the lease.
+        self.now = start + dispatch.LEASE_SECONDS - dispatch.LEASE_RENEW_BELOW - 1
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual(self.state(), (owner, lease_until, heartbeat))
+        self.assertTrue(dispatch.healthy(self.push, now=self.now))
+        # Once it is down to LEASE_RENEW_BELOW it is renewed for a full lease.
+        self.now = start + dispatch.LEASE_SECONDS - dispatch.LEASE_RENEW_BELOW
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual(self.state(),
+                         (owner, self.now + dispatch.LEASE_SECONDS, self.now))
+        self.assertTrue(dispatch.healthy(self.push, now=self.now))
+
+    def test_lease_is_renewed_when_the_clock_has_gone_backwards(self):
+        self.row(self.now - 10, "aaa", battery=25)
+        self.worker.run_once()
+        self.now -= 3600  # a lease "from the future" would otherwise never come due
+        self.assertTrue(self.worker.run_once())
+        self.assertEqual(self.state(),
+                         ("owner-one", self.now + dispatch.LEASE_SECONDS, self.now))
+        self.assertTrue(dispatch.healthy(self.push, now=self.now))
+
+    def test_an_unrenewed_lease_still_lets_a_new_worker_take_over_once_it_lapses(self):
+        self.row(self.now - 10, "aaa", battery=25)
+        self.worker.run_once()
+        self.now += dispatch.LEASE_SECONDS - dispatch.LEASE_RENEW_BELOW - 1
+        self.worker.run_once()  # reads the lease, writes nothing
+        replacement = self.dispatcher("owner-two")
+        self.assertFalse(replacement.run_once())
+        self.now += dispatch.LEASE_SECONDS  # the old worker stopped renewing: it lapses
+        self.assertTrue(replacement.run_once())
+        self.assertFalse(self.worker.run_once())
 
     def test_retry_uses_same_event_id_and_lapsed_plus_tracks_memory(self):
         registrations.put(self.push, binding("installation_1234567890"))
@@ -874,9 +946,7 @@ class DispatcherTest(unittest.TestCase):
     def test_new_worker_takes_over_after_lease_expires(self):
         self.row(self.now - 10, "aaa", battery=25)
         self.worker.run_once()
-        replacement = dispatch.Dispatcher(self.telemetry, self.push, self.relay,
-                                          summary_reader=self.reader,
-                                          now=lambda: self.now, owner="owner-two")
+        replacement = self.dispatcher("owner-two")
         self.assertFalse(replacement.run_once())
         self.now += dispatch.LEASE_SECONDS + 1
         self.assertTrue(replacement.run_once())
@@ -886,9 +956,7 @@ class DispatcherTest(unittest.TestCase):
         registrations.put(self.push, binding("installation_abcdefghij"))
         self.row(self.now - 20, "aaa", battery=25)
         self.worker.run_once()
-        replacement = dispatch.Dispatcher(self.telemetry, self.push, self.relay,
-                                          summary_reader=self.reader,
-                                          now=lambda: self.now, owner="owner-two")
+        replacement = self.dispatcher("owner-two")
 
         def outlive_the_lease():
             self.now += dispatch.LEASE_SECONDS + 1
