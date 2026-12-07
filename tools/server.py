@@ -532,7 +532,55 @@ def send_control(opcode, timeout=20):
                 try: _save_creds(c)
                 except Exception: pass
             break
+    # 0x44 on an old session (#26): a token days old keeps reading telemetry fine but the T-Box
+    # refuses every command with 0x44 until the account logs in again. So on a 0x44 from a token
+    # older than an hour: log in once (through the login guard) and resend that same frame. 0x44 is
+    # a full verdict where nothing was actuated, so the resend cannot double a command. If the fresh
+    # session gets 0x44 too, it really is the T-Box allow-list (#18). With the README's second
+    # account the re-login only touches the dashboard's own account; on a shared account it signs
+    # the phone app out once, which beats a command that can never work.
+    age = _token_age()
+    if _refused_44(plain, d) and age > RELOGIN_44_AGE:
+        mode = d.get("mode")
+        try:
+            LOG.info("control %s -> 0x44 on a %s-old token: logging in again, resending once", opcode,
+                     "unknown" if age == float("inf") else "%d min" % (age // 60))
+            _refresh_session()
+            t0 = time.time()
+            d, _ = _send_control_once(vid, dsn, data, timeout)   # the same frame, `data` as last sent
+            _log_control(opcode, d, _frame_kind(plain, data), t0, True)
+            d["mode"] = mode
+            d["relogged"] = True
+        except Exception as e:
+            d["relogin_error"] = str(e)[:160]          # the 0x44 stands; `d` is still the first reply
+            LOG.warning("control %s: no resend after 0x44 (%s)", opcode, d["relogin_error"])
     return d
+
+RELOGIN_44_AGE = 3600     # s: a 0x44 from a token younger than this is taken as the allow-list at once
+REFUSED_44_RELOGGED = ("No operation permission, even after refreshing the session: this CarLinko "
+                       "account isn't authorised on the car's T-Box")
+
+_RELOGIN_44_LOCK = threading.Lock()
+
+def _token_age():
+    import auth
+    try: return time.time() - os.path.getmtime(auth.TOKEN_FILE)
+    except Exception: return float("inf")
+
+def _refresh_session():
+    """One login through the login guard (it raises auth.LoginWait while backing off or capped), unless
+    another command has just made one: the server is threaded, and two commands that both got 0x44
+    on the same old token would otherwise log in twice, the second login invalidating the first's."""
+    import auth
+    with _RELOGIN_44_LOCK:
+        if _token_age() > RELOGIN_44_AGE:
+            auth.login()
+
+def _refused_44(op, d):
+    """The T-Box's full verdict 0x44 on a 74xx command (not a bare '74RR' frame rejection, which
+    _frame_rejected() answers by trying the other frame mode)."""
+    return (str(d.get("code")) == "0000" and not _frame_rejected(op, d)
+            and control_verdict(op, d.get("data"))[1] == "44")
 
 def _frame_rejected(op, d):
     """True only when the T-Box could not read the frame: code 0000 with a bare 2-byte '74RR'
@@ -625,11 +673,17 @@ def _with_verdict(res, op, d):
     Additive -- `ok`, `status` and `error` are decided by the caller and are not changed here.
     `confirmed` is written only when it is true: control_and_confirm() owns that key for a
     confirm:true call (the body-state read-back), and a client that has always treated a missing
-    `confirmed` as "no read-back" must keep seeing it missing."""
+    `confirmed` as "no read-back" must keep seeing it missing. `relogged` follows the same rule:
+    written only when true, i.e. a 0x44 from an old token made send_control() log in again and
+    resend (#26). A 0x44 that survives that is the T-Box allow-list, and `reason` then says so."""
     reached = str(d.get("code")) == "0000"
     _, byte, reason = control_verdict(op, d.get("data")) if reached else (False, None, None)
     if byte is None:
         byte = res.get("status")                           # a 78xx echo: upstream reads no verdict
+    if d.get("relogged"):
+        res["relogged"] = True
+        if byte == "44":
+            reason = REFUSED_44_RELOGGED
     res["result"] = byte
     res["reason"] = reason
     if d.get("mode"):

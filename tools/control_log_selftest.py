@@ -23,7 +23,11 @@ OTHER = {**TIGGO, "vehicle": {"model": "Some Other Car", "vin": "LVVDB11B0TD0000
 
 class ControlLogTest(unittest.TestCase):
     def setUp(self):
-        for target, kwargs in ((server, {"_read_token": {"return_value": "tok"}}),
+        # A 0x44 from a token over an hour old makes send_control() log in again and resend (#26).
+        # These are framing and log checks, so the token is fresh: a 0x44 is the allow-list, and
+        # nothing here can reach auth.login() (which, with a creds.json at hand, is a real login).
+        for target, kwargs in ((server, {"_read_token": {"return_value": "tok"},
+                                         "_token_age": {"return_value": 0.0}}),
                                (auth, {"api_base": {"return_value": "https://example.invalid"}})):
             for name, opts in kwargs.items():
                 p = patch.object(target, name, **opts)
