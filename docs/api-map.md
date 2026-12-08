@@ -534,6 +534,20 @@ when it falls back to the plain frame), the login (20 s at most) and the resend,
 `timeOut` + 8 s, so a client's timeout for these routes has to allow for it. A login from the
 dashboard signs the official app out when they share an account (see the README's second account).
 
+### Per-wheel tyre state (since the 2026-12 upstream sync; upstream `25d79a6`, `7c0a851`)
+On an indirect-TPMS car whose frames are 79 bytes (the J5 after its Nov 2026 OTA), `/api/summary`
+carries the car's own state for each wheel. No capability ID: a client tells by the field.
+- `tpms[i].state` is `"Normal"`, `"Insufficient"`, `"Incompatible"` or `"Under-inflated"`, or `null`
+  for a byte CarLinko's app shows as `--`; `tpms[i].warn` is a boolean. `psi` and `temp` stay `null`.
+  Both are written only when `tyre_states` is.
+- `tyre_states` is the four raw bytes `[FL, FR, RL, RR]`. `null` on an older frame, and absent in demo
+  (absent is unknown, not normal).
+- `tyre_status` is `"Check tyres"` while any wheel warns. On an indirect car it stayed `"Normal"`
+  before, so a client that treats any other value as a warning now sees one. `alert_summary()` shares
+  the helper (`_tyre_state_fields`), so the push dispatcher judges the same wheels.
+- Which byte maps to which wheel is upstream's reading of CarLinko 1.14.10 and one live sample
+  (rear-left, 2026-11-18); a second car has not confirmed it.
+Additive: no `api_version` bump.
 ### `login_guard` and `POST /api/relogin` (since 2026-11-10)
 
 `/api/summary` carries `login_guard`: `null` while automatic CarLinko logins are allowed, else
