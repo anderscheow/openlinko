@@ -1347,7 +1347,8 @@ function renderBars(){
     '<span class="pc num">' + Math.round(pct) + '%</span></span>';
   let h = '';
   if(S.battery != null) h += bar('ev', 'batt', S.battery);
-  if(S.fuel != null)    h += bar('fu', 'fuel', S.fuel);
+  const fu = (S.fuel && typeof S.fuel === 'object') ? S.fuel.pct : S.fuel;   // PHEV: {pct, l_100, ...}
+  if(fu != null)        h += bar('fu', 'fuel', fu);
   el.innerHTML = h;
   const pc = el.querySelector('.bar.ev .pc');
   if(pc) flash(pc, 'soc', S.battery);
@@ -1512,8 +1513,10 @@ function renderCards(){
   const ds = doorSummary();
   const e = S.energy || {};
   const cons = e.consumption != null ? e.consumption + ' kWh/100km' : 'No data yet';
+  const tyreBad = (S.tpms || []).map((w, i) => w.warn ? ['FL', 'FR', 'RL', 'RR'][i] : null).filter(Boolean);
   const tyreSub = S.tyre_indirect === false
     ? (S.tyre_status === 'Normal' ? 'Normal' : 'Check tyres')
+    : tyreBad.length ? 'Check ' + tyreBad.join(', ')          // per-wheel state from the car
     : (S.tyre_status || 'Status only');
   const sp = acSetPoint();
   const cabin = S.ac_on ? 'On' + (sp != null ? ' \u00b7 ' + sp + '\u00b0C' : '') : 'Not turned on';
@@ -2074,7 +2077,16 @@ function renderTyres(){
   // reading. With indirect TPMS the car reports ONE status for the whole vehicle, so all four are
   // drawn in the same state and the caption says so — four different colours here would be a lie.
   let wheels, vals = null, cap;
-  if(indirect){
+  const perWheel = indirect && t.some(w => w.state);   // per-wheel state (79-byte frames, Nov 2026 OTA)
+  if(perWheel){
+    wheels = t.map(w => w.state ? (w.warn ? 'bad' : 'ok') : '');
+    vals = t.map(w => w.state || '');
+    const names = ['front-left', 'front-right', 'rear-left', 'rear-right'];
+    const badOnes = t.map((w, i) => w.warn ? names[i] : null).filter(Boolean);
+    cap = badOnes.length
+      ? 'The car flags the <b>' + badOnes.join(', ') + '</b> tyre: ' + t.find(w => w.warn).state.toLowerCase() + '. Check it, then reset TPMS on the head unit.'
+      : 'All four reading <b>normal</b>, as reported by the car for each wheel.';
+  } else if(indirect){
     wheels = ok ? 'ok' : 'bad';
     cap = ok
       ? 'All four reading <b>normal</b>. This car reports one status for the whole vehicle, not four pressures.'
@@ -2102,8 +2114,8 @@ function renderTyres(){
     '</div>' +
     '<div class="note">' + (indirect
       ? 'This car uses indirect TPMS: it infers a soft tyre from wheel speed rather than from pressure ' +
-        'sensors, so it can only report normal or not. Per-wheel pressures appear here on cars with real ' +
-        'sensors.'
+        'sensors, so it reports a state per wheel (normal, insufficient) but never a pressure. Per-wheel ' +
+        'pressures appear here on cars with real sensors.'
       : 'Pressures from the last frame that carried live sensors.') + '</div>';
   mount3d('tyres', 'tyreCar', 'tyres', {
     wheels: Array.isArray(wheels) ? wheels : [wheels, wheels, wheels, wheels],

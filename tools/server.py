@@ -171,6 +171,11 @@ _CAR_PHOTO = os.path.join(_DATA, "car-photo.img")
 _CAR_PHOTO_OWNER = os.path.join(_DATA, "car-photo-owner.img")
 _CAR_PHOTO_MAX = 8 * 1024 * 1024                       # same cap as the CarLinko fetch below
 TPMS_POS = ["FL", "FR", "RL", "RR"]
+# Indirect-TPMS wheel state byte -> (label, is_warning), exactly as CarLinko's
+# _applyIndirectTirePressure maps it; any other value the app shows as "--".
+TYRE_STATE = {0: ("Normal", False), 1: ("Insufficient", True), 2: ("Incompatible", True),
+              3: ("Normal", False), 4: ("Under-inflated", True), 5: ("Normal", False),
+              6: ("Normal", False), 7: ("Normal", False)}
 
 def _vehicle_img():
     """The car's own CarLinko render URL, read fresh so a web login or photo refresh takes
@@ -201,10 +206,16 @@ def is_configured():
     c = _creds()
     return bool(c.get("email") and c.get("password") and c.get("vehicle_id"))
 
+# CarLinko regions that answer a login (checked 25 Nov 2026); the API host is cqr-api-<region>.hzhjcl.com
+REGIONS_HINT = "sea, emea, me, saf, vn"
+
 def web_login(email, password, region="sea", gmaps_key=None, dashboard_password=None):
     """Run the same flow as setup.py from a browser POST: log in, auto-detect the car, persist."""
     c = _creds()
-    c["email"] = email.strip(); c["password"] = password; c["region"] = (region or "sea").strip() or "sea"
+    region = (region or "sea").strip().lower() or "sea"
+    if not re.fullmatch(r"[a-z]{2,8}", region):        # it becomes part of the API host name
+        raise ValueError("region must be a short name such as " + REGIONS_HINT)
+    c["email"] = email.strip(); c["password"] = password; c["region"] = region
     if gmaps_key and gmaps_key.strip():
         c["gmaps_key"] = gmaps_key.strip()
     cpath = os.path.join(_DATA, "creds.json")
@@ -994,6 +1005,11 @@ def decode(hexstr):
         # fuel range once the car is known to have a tank.
         d["headline_range_km"] = int.from_bytes(b[70:72], "big")
     d["tyre"] = b[44:52] if len(b) >= 52 else None         # 4 psi + 4 temp, FF=parked
+    # Per-wheel tyre state on indirect-TPMS cars (79-byte frames, since the J5's Nov 2026 OTA):
+    # b75 FL, b76 FR, b77 RL, b78 RR. From CarLinko 1.14.10's tirePressure{Lq,Rq,Lh,Rh}Analysis
+    # (list index 73-76, which is blob offset +2) and _applyIndirectTirePressure for the values.
+    # Live-checked 2026-11-18: b77 went 0 -> 1 as the app showed rear-left "Insufficient".
+    d["tyre_state"] = list(b[75:79]) if len(b) >= 79 else None
     return d
 
 _CC = _creds()          # per-model overrides; anything not set falls back to known_cars.CARS
@@ -1904,6 +1920,18 @@ def _tyre_fields(frame, latest_ts, now):
         out["tyre_status"] = "Check tyres" if any(p < 28 or p > 40 for p in raw_psi) else "Normal"
     return out
 
+def _tyre_state_fields(dec, out):
+    """Indirect TPMS sends no pressure, only the car's own per-wheel state (79-byte frames, since the
+    J5's Nov 2026 OTA; upstream 7c0a851): read it off the newest frame, stamp `state` and `warn` on
+    each tpms[] entry, and let a flagged wheel turn tyre_status to "Check tyres". Shared by summary()
+    and alert_summary(), so the push dispatcher judges the same tyres the app shows."""
+    states = dec.get("tyre_state")
+    out["tyre_states"] = states
+    if out["tyre_indirect"] and states:
+        for w, s in zip(out["tpms"], states):
+            w["state"], w["warn"] = TYRE_STATE.get(s, (None, False))
+        if any(w["warn"] for w in out["tpms"]):
+            out["tyre_status"] = "Check tyres"
 # 12V watch thresholds. The car reports its 12V in steps of ~0.21 V (12.15, 12.36, 12.57 ...), and a
 # healthy battery parked overnight rests at 12.36-12.57 V -- about two-thirds charged, so the old
 # 12.5 V "low" line flagged every ordinary night. ~12.2 V is half charge; 11.9 V is flat enough that
@@ -2039,6 +2067,7 @@ def alert_summary(data, now, tyre_frame=None):
     if detail:
         out["charging"]["session"] = {**session_detail(detail), "ongoing": detail is live}
     out.update(_tyre_fields(_last_tyre_frame(data) or tyre_frame, ts, now))
+    _tyre_state_fields(dec, out)
     out.update(_volt12_watch(data, now))
     return out
 
@@ -2133,7 +2162,7 @@ def _summary():
            "trips": [],
            "tpms": [{"pos": p, "psi": None, "temp": None, "valid": False} for p in TPMS_POS],
            "tpms_updated": None, "tpms_age_min": None, "tpms_live": False, "tpms_raw": None,
-           "tyre_status": "Normal", "tyre_indirect": True,
+           "tyre_status": "Normal", "tyre_indirect": True, "tyre_states": None,
             "km": {"today": None, "week": None, "month": None},
             "charges": {"week": None, "month": None},
             "history": [], "resync_km": "skip"}
@@ -2177,6 +2206,7 @@ def _summary():
     now = time.time()
     out["moving"] = _moving(data, now)
     out.update(_tyre_fields(_last_tyre_frame(data), ts, now))
+    _tyre_state_fields(dec, out)
 
     # Daily distance comes from trips, each bucketed by the day it STARTED: a drive that crosses
     # midnight (23:45 -> 00:30) stays one trip on the day it began, so "today" only ever shows
@@ -3016,7 +3046,8 @@ STREAM_TICK = 1.0     # how often the watcher looks at the newest row
 STREAM_FRESH = 30     # re-send an unchanged summary this often so "Updated x ago" stays honest
 STREAM_PING = 15      # SSE comment so proxies (tailscale serve) keep an idle stream open
 _stream_cv = threading.Condition()
-_stream_state = {"seq": 0, "body": None, "started": False}
+_stream_state = {"seq": 0, "body": None, "started": False,
+                 "clients": 0}         # open /api/stream connections; the watcher sleeps at 0
 
 def _latest_raw():
     conn = sqlite3.connect(f"file:{DB}?mode=ro", uri=True, timeout=5)
@@ -3034,9 +3065,15 @@ def _stream_publish():
         _stream_cv.notify_all()
 
 def _stream_watch():
+    # Upstream e1ea78b (#22) made this wait for a client and shared one cached body between
+    # /api/summary and the stream. Only the waiting is taken: summary() already shares one
+    # computation between callers (SUMMARY_TTL, keyed on the database, creds and price book), and a
+    # second cache keyed on the newest frame alone would serve a stale body after a price-book save.
     last_raw, last_pub = object(), 0.0
     while True:
         try:
+            with _stream_cv:            # nobody listening: no DB reads, no summary() builds
+                _stream_cv.wait_for(lambda: _stream_state["clients"] > 0)
             raw = None if DEMO else _latest_raw()
             if raw != last_raw or time.time() - last_pub >= STREAM_FRESH:
                 _stream_publish(); last_raw, last_pub = raw, time.time()
@@ -3219,7 +3256,10 @@ class H(BaseHTTPRequestHandler):
         for k, v in (extra or {}).items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass                        # tab closed before the reply landed
 
     def _authed(self):
         return (not _gated()) or valid_session(_cookie_sid(self.headers.get("Cookie")))
@@ -3431,12 +3471,14 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Accel-Buffering", "no")
             self.end_headers()
+            with _stream_cv:
+                _stream_state["clients"] += 1
+                _stream_cv.notify_all()                # wake the watcher if it was idle
             try:
                 self.wfile.write(b"retry: 3000\n\n")
+                body = json.dumps(summary()).encode()     # fresh: the watcher may have been idle for hours
                 with _stream_cv:
-                    seq, body = _stream_state["seq"], _stream_state["body"]
-                if body is None:                       # watcher hasn't published yet
-                    body = json.dumps(summary()).encode()
+                    seq = _stream_state["seq"]
                 while True:
                     if body is not None:
                         self.wfile.write(b"data: " + body + b"\n\n"); self.wfile.flush()
@@ -3449,6 +3491,9 @@ class H(BaseHTTPRequestHandler):
                         self.wfile.write(b": ping\n\n"); self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 pass                                   # tab closed
+            finally:
+                with _stream_cv:
+                    _stream_state["clients"] -= 1
             return
         if path == "/api/carreport":                   # "Add my car" issue: redacted model/config/frames
             if not self._authed():
@@ -3857,10 +3902,10 @@ class H(BaseHTTPRequestHandler):
                     code = m.group(1) if m else "?"
                     if code == "10012":                    # CarLinko: 用户不存在 (user does not exist)
                         msg = ("No CarLinko account with that email in this region (code 10012). "
-                               "Check the email, or try another region (sea / emea).")
+                               "Check the email, or try another region (" + REGIONS_HINT + ").")
                     else:
                         msg = (f"Login failed (code {code}) — check your email and password, "
-                               "or try another region (sea / emea).")
+                               "or try another region (" + REGIONS_HINT + ").")
                 self._send(200, json.dumps({"ok": False, "error": msg[:160]}).encode(), "application/json")
             return
         if path == "/api/unlock":                          # re-enter the dashboard password to get a session

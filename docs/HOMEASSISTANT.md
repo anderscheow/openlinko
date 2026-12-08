@@ -115,6 +115,7 @@ service it registers).
 | `energy.consumption` | car's avg kWh/100km |
 | `energy.today_kwh` | energy used today (kWh) |
 | `tyre_status` | `Normal` / `Check tyres` (indirect TPMS, no PSI) |
+| `tyre_states` | raw per-wheel tyre state `[FL, FR, RL, RR]` (0 = normal, 1 = insufficient, 2 = incompatible, 4 = under-inflated; `null` on older 73-byte frames). Each `tpms[i]` also carries `state` (label) and `warn` |
 | `insights.rp_per_km`, `insights.real_range` | running cost / real-world range |
 
 ## MQTT (not packaged yet)
