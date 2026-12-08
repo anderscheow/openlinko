@@ -118,6 +118,9 @@ and one screen per part of it. The classic interface is still at `/index.html` (
 - **Head unit add-on** — Climate Gesture: two-finger fan and temperature control on the J5 head
   unit, installed from the dashboard over the local network. See [Head unit add-on](#head-unit-add-on-climate-gesture).
 - **BEV and PHEV** — fuel level, fuel range and fuel consumption on PHEVs.
+- **Find my car (opt-in)** — where the car is parked, a Navigate button for your phone's maps app,
+  and the route of each trip, from CarLinko's cached position. Off by default; works where the cloud
+  has a position (Tiggo 7 CSH, Malaysia; not the J5 in Indonesia). See [docs/LOCATION.md](docs/LOCATION.md).
 - **Home Assistant** — read it over REST sensors with battery-low / charge-done notifications
   ([docs/HOMEASSISTANT.md](docs/HOMEASSISTANT.md)). For a native integration see [Related projects](#related-projects).
 - **Extras (optional, need a Google Maps key)** — long-trip charge planner and SPKLU charger map.
@@ -513,7 +516,7 @@ host one service holding everyone's credentials. Different models can override
   installers (`install.sh`, `termux-setup.sh`, `start.bat` at the root) and deploy scripts
 - `web/` — the PWA (`v2.html` default, `index.html` classic, vendored `leaflet.*` / `three.module.min.js`)
 - `headunit/` — the Climate Gesture head-unit add-on (Java source + built APK)
-- `docs/` — API map, control opcodes, CI/CD, Home Assistant notes
+- `docs/` — API map, control opcodes, CI/CD, Home Assistant notes, car location
 - `research/` — the reverse-engineering scripts behind those docs; not needed to run anything ([README](research/README.md))
 - `PRODUCT.md`, `DESIGN.md` — product + visual design notes
 
