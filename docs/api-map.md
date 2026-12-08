@@ -506,6 +506,29 @@ otherwise, because `confirm: true` calls already use `confirmed` for the body-st
 `/api/actemp` and `/api/seat` answer with the same fields. Nothing was removed or renamed, so
 `api_version` stays 2.
 
+**`44` on an old session (since 2026-12-08; upstream `3c5e8ce`, #26).** `44` is the app's
+`sub_permission_error`, and it has two causes: the T-Box's allow-list of account ids (#18), and a
+session days old, which keeps reading telemetry while the T-Box refuses every command until the
+account logs in again. The server cannot tell them apart from the reply, so `send_control()` goes by
+the age of the token (`token.txt`'s mtime):
+
+- A `44` from a token **over an hour old**: one `auth.login()` through the login guard (at most 6 an
+  hour, with backoff; a guard that says wait leaves the first reply as it was), then the **same
+  frame** once more. `44` is a full verdict with nothing actuated, so the resend cannot double a
+  command, and a reply that is not a `44` (a bare `74RR`, an init command, a gateway error) never
+  triggers it. Two commands refused on the same old token share one login.
+- A `44` from a token **under an hour old** is the allow-list at once, with no login.
+- A resend carries **`relogged: true`**, left out otherwise like `confirmed`. A `44` that survives
+  it has `reason` "No operation permission, even after refreshing the session: this CarLinko account
+  isn't authorised on the car's T-Box"; one that never relogged keeps the shorter allow-list text.
+  `ok`, `status`, `error` and `result` are as for any `44`.
+
+Additive: no `api_version` bump and no capability ID, so a client tells by the field. A command that
+relogs takes a CarLinko login longer than one that does not: the reply waits on the first POST (two
+when it falls back to the plain frame), the login (20 s at most) and the resend, each POST allowed
+`timeOut` + 8 s, so a client's timeout for these routes has to allow for it. A login from the
+dashboard signs the official app out when they share an account (see the README's second account).
+
 ### `login_guard` and `POST /api/relogin` (since 2026-11-10)
 
 `/api/summary` carries `login_guard`: `null` while automatic CarLinko logins are allowed, else

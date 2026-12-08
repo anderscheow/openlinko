@@ -238,6 +238,12 @@ account was a second account):
 > auto-detect finds the vehicle, you're good). If it can't, the alternative is to just use one
 > account and accept the occasional re-login.
 
+A session several days old can keep reading the car while the car refuses every **command** with
+"No operation permission" (`0x44`). So when a command gets that from a login over an hour old, the
+dashboard logs in once (inside the login guard) and sends it again; the reply says `relogged`. On a
+shared account that login signs the app out once. If the refusal comes back on the fresh login, the
+account really isn't authorised on the car's T-Box, and the message says so.
+
 ### Quick start — Windows, no Docker (easiest)
 1. On this page click **Code → Download ZIP**, then extract it.
 2. Double-click **`start.bat`**. First run installs Python if you lack it (then double-click again)
