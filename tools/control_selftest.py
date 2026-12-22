@@ -6,6 +6,7 @@ left alone. Nothing here touches the network or real data.
     python3 tools/control_selftest.py
 """
 import atexit
+import calendar
 import json
 import os
 import sys
@@ -20,12 +21,26 @@ atexit.register(_TMP.cleanup)
 os.environ["CARLINKO_DATA"] = _TMP.name        # never the real creds.json / token.txt
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import auth     # noqa: E402
+import carlinko_crypto  # noqa: E402
 import server   # noqa: E402
 
 OP = "741001"
 REFUSED = {"code": "0000", "data": "x__" + OP + "44"}
 DONE = {"code": "0000", "data": "x__" + OP + "00"}
 BARE_REJECT = {"code": "0000", "data": "x__7444"}      # a frame the T-Box could not read, not a verdict
+AUTH_OK = {"code": "0000", "data": "x__780100"}        # the T-Box took the authorisation time
+VIN, UID = "LVVDB11B0TD000001", "42"
+NOW = 1_800_000_000
+END = "2027-03-01 08:00:00"                          # UTC, as /user/vehicle reports it
+LEFT = calendar.timegm(time.strptime(END, "%Y-%m-%d %H:%M:%S")) - NOW
+
+
+def setUpModule():
+    # A 0x44 asks /user/vehicle for the authorisation time (AUTH_TIME_OP): no car here, so no time,
+    # and nothing below reaches the network. AuthTimeHandshake gives it one.
+    p = patch.object(server, "_vehicle_raw", return_value={})
+    p.start()
+    unittest.addModuleCleanup(p.stop)
 
 
 class Retry44(unittest.TestCase):
@@ -208,6 +223,102 @@ class ThroughTheRealPost(unittest.TestCase):
         self.assertEqual(server.control_verdict(OP, d["data"])[1], "00")
         self.assertEqual(sum("(after relogin)" in line for line in logs.output), 1)
         self.assertFalse(any("SN-SECRET" in line or "new-token" in line for line in logs.output))
+
+
+class AuthTimeHandshake(unittest.TestCase):
+    """A 0x44 on an authorised account: hand the T-Box the seconds left on the authorisation (`7801`),
+    and on its `780100` send the refused command again. Captured from app 1.14.10 on 2026-12-22
+    (A/C on -> 74100144, 7801 -> 780100, A/C on -> 74100100); the 7801 layout is pinned against that
+    capture's ciphertext in carlinko_crypto's own self-test."""
+    CREDS = {"vehicle_id": "V1", "device_sn": "SN", "user_id": UID, "vehicle": {"vin": VIN}}
+
+    def setUp(self):
+        with open(auth.TOKEN_FILE, "w") as f:
+            f.write("tok")                                   # fresh: the #26 re-login must not fire
+        self.sent = []
+
+    def run_with(self, replies, vehicle=None, creds=None):
+        """send_control(OP) with `replies` answering each POST in order; returns (reply, logins)."""
+        def once(vid, dsn, data, timeout):
+            self.sent.append(data)
+            return dict(replies[len(self.sent) - 1]), False
+        vehicle = {"endTime": END} if vehicle is None else vehicle
+        with patch.object(server, "_creds", return_value=creds or self.CREDS), \
+             patch.object(server, "_vehicle_raw", return_value=vehicle), \
+             patch.object(server.time, "time", return_value=NOW), \
+             patch.object(server, "_token_age", return_value=0.0), \
+             patch.object(server, "_send_control_once", side_effect=once), \
+             patch.object(auth, "login") as lg:
+            return server.send_control(OP), lg.call_count
+
+    def rebuilt(self, frame, opcode, extra=b""):
+        """The frame the app would send for `opcode`, built again from the random bytes `frame`
+        carries. Equal to `frame` means it carries exactly that opcode, VIN, user id and `extra`
+        (the repo has the AES encrypt only, so a frame is checked by rebuilding it)."""
+        return carlinko_crypto.build_control_payload(opcode, VIN, UID, rand=bytes.fromhex(frame[2:18]),
+                                                     extra=extra)
+
+    def test_a_0x44_is_answered_with_the_time_and_the_same_command_again(self):
+        d, logins = self.run_with([REFUSED, AUTH_OK, DONE])
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.sent[1], self.rebuilt(self.sent[1], "7801", b"\x00" + LEFT.to_bytes(4, "big")))
+        self.assertEqual(self.sent[2], self.rebuilt(self.sent[2], OP))   # the command, as the app sends it
+        self.assertEqual(server.control_verdict(OP, d["data"])[1], "00")
+        self.assertEqual(logins, 0)                                      # no re-login: the phone stays in
+
+    def test_the_resend_keeps_the_mode_the_command_first_went_out_in(self):
+        d, _ = self.run_with([REFUSED, AUTH_OK, DONE])
+        self.assertEqual(d["mode"], "encrypted")
+
+    def test_a_car_that_takes_no_time_keeps_its_0x44(self):
+        d, _ = self.run_with([REFUSED, {"code": "0000", "data": "x__780144"}])
+        self.assertEqual(len(self.sent), 2)                           # the command is not sent again
+        self.assertEqual(server.control_verdict(OP, d["data"])[1], "44")
+
+    def test_a_gateway_error_on_the_time_keeps_the_0x44(self):
+        d, _ = self.run_with([REFUSED, {"code": "-1", "msg": "no reply"}])
+        self.assertEqual(len(self.sent), 2)
+        self.assertEqual(server.control_verdict(OP, d["data"])[1], "44")
+
+    def test_a_still_refused_resend_is_reported_as_refused(self):
+        d, _ = self.run_with([REFUSED, AUTH_OK, REFUSED])
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(server.control_verdict(OP, d["data"])[1], "44")
+
+    def test_no_end_time_means_no_handshake(self):
+        for vehicle in ({}, {"endTime": None}, {"endTime": "never"}):
+            self.sent.clear()
+            d, _ = self.run_with([REFUSED], vehicle=vehicle)
+            self.assertEqual(len(self.sent), 1, vehicle)
+            self.assertEqual(server.control_verdict(OP, d["data"])[1], "44")
+
+    def test_an_authorisation_that_has_run_out_is_not_handed_over(self):
+        self.assertIsNone(self.left("2020-01-01 00:00:00"))
+
+    def test_an_end_time_too_far_for_four_bytes_is_not_handed_over(self):
+        self.assertIsNone(self.left("2300-01-01 00:00:00"))
+
+    def test_seconds_left_is_counted_in_utc(self):
+        self.assertEqual(self.left(END), LEFT)
+
+    def left(self, end):
+        with patch.object(server, "_vehicle_raw", return_value={"endTime": end}):
+            return server._auth_seconds_left(now=NOW)
+
+    def test_a_car_without_a_vin_has_no_frame_to_send(self):
+        creds = {**self.CREDS, "vehicle": {}}
+        with patch.object(server, "_creds", return_value=creds), \
+             patch.object(server, "_vehicle_raw", return_value={"endTime": END}):
+            self.assertIsNone(server._auth_time_frame(now=NOW))
+
+    def test_a_done_command_never_asks_for_the_time(self):
+        d, _ = self.run_with([DONE])
+        self.assertEqual(len(self.sent), 1)
+
+    def test_an_init_command_never_asks_for_the_time(self):
+        reply = {"code": "0000", "data": "x__77" + "00" * 23}
+        with patch.object(server, "_vehicle_raw", side_effect=AssertionError("asked")):
+            self.assertIs(server._resend_after_auth_time("77", "77", reply, "V1", "SN", 20), reply)
 
 
 class ConfirmedCommand(unittest.TestCase):

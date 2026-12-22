@@ -478,7 +478,7 @@ def _user_id():
             pass
     return str(uid or "")
 
-def _control_data(opcode):
+def _control_data(opcode, extra=b""):
     """74xx actuation commands must be AES-encrypted: the CarLinko T-Box firmware (>= 2.3.1_051A01R,
     ~Nov 2026) rejects a plain 74xxyy frame with a bare '__7404'. Init commands (2301/24/77) stay
     plain. The scheme (reversed from app 1.14.10) lives in carlinko_crypto; it embeds VIN + userId.
@@ -487,8 +487,9 @@ def _control_data(opcode):
     app's own frames, on a Chery Tiggo 7 CSH PHEV (050F01R, upstream #18); this fork's own Tiggo 7
     CSH answered an encrypted '741001' with '__74100100' where plain got '__7404' (2026-11-13). The
     app 1.14.10 encrypts for all cars. send_control() still falls back to plain if a car rejects the
-    encrypted frame, for any firmware that was never updated."""
-    if not opcode.lower().startswith("74"):
+    encrypted frame, for any firmware that was never updated. The `7801` authorisation-time frame is
+    encrypted the same way, with its time field as `extra` (see _auth_time_frame)."""
+    if not opcode.lower().startswith(("74", "7801")):
         return opcode
     v = _creds().get("vehicle") or {}
     vin = (v.get("vin") or "")
@@ -496,7 +497,7 @@ def _control_data(opcode):
         import carlinko_crypto
         uid = _user_id()
         if vin and vin != "—" and uid:
-            return carlinko_crypto.build_control_payload(opcode, vin, uid)
+            return carlinko_crypto.build_control_payload(opcode, vin, uid, extra=extra)
     except Exception as e:
         import sys; print("control encrypt failed:", e, file=sys.stderr)
     return opcode   # fall back to plain (fails visibly with __7404) rather than crash
@@ -508,6 +509,56 @@ def _frame_kind(opcode, data):
     if data != opcode:
         return "enc"
     return "plain" if opcode.lower().startswith("74") else "init"
+
+# The T-Box keeps a time window per authorised (non-owner) account and answers a 74xx command with
+# 0x44 until the app has told it how long that window still has to run. The app does so with
+# `7801` + VIN + userId + `00` + the seconds left as 4 big-endian bytes (the `endTime` of
+# /user/vehicle, UTC), gets `780100`, then sends the refused command again, the same frame. Captured
+# from app 1.14.10 on 2026-12-22: A/C on -> 74100144, 7801 -> 780100, A/C on again -> 74100100.
+AUTH_TIME_OP = "7801"
+
+def _auth_seconds_left(now=None):
+    """Seconds this account's authorisation on the car still has to run: the `endTime` of
+    /user/vehicle ("YYYY-MM-DD HH:MM:SS", UTC). None when the car reports none, it cannot be read, or
+    it has passed or does not fit the frame's 4 bytes: there is nothing sane to hand over then."""
+    try:
+        end = calendar.timegm(time.strptime(str((_vehicle_raw() or {}).get("endTime")).strip(),
+                                            "%Y-%m-%d %H:%M:%S"))
+    except Exception:
+        return None
+    left = int(round(end - (time.time() if now is None else now)))
+    return left if 0 < left <= 0xFFFFFFFF else None
+
+def _auth_time_frame(now=None):
+    """The AES `7801` frame for the seconds left, or None when it cannot be built: no time to hand
+    over, or no VIN / user id to encrypt with (_control_data then returns the bare opcode, which the
+    T-Box would read as a different command)."""
+    left = _auth_seconds_left(now)
+    if left is None:
+        return None
+    data = _control_data(AUTH_TIME_OP, extra=b"\x00" + left.to_bytes(4, "big"))
+    return None if data == AUTH_TIME_OP else data
+
+def _resend_after_auth_time(plain, data, d, vid, dsn, timeout):
+    """The app's own answer to a 0x44 (see AUTH_TIME_OP): hand the T-Box the authorisation time, and
+    on its `780100` send `data` again. Returns the resend's reply (carrying `d`'s `mode`), or `d`
+    itself when there was nothing to hand over or the car did not take it, so the 0x44 stands. 0x44 is
+    a full verdict where nothing was actuated, so the resend cannot double a command."""
+    if not _refused_44(plain, d):
+        return d
+    frame = _auth_time_frame()
+    if frame is None:
+        return d
+    t0 = time.time()
+    ack, relogin = _send_control_once(vid, dsn, frame, timeout)
+    _log_control(AUTH_TIME_OP, ack, "enc", t0, relogin)
+    if str(ack.get("code")) != "0000" or _ack_status(AUTH_TIME_OP, ack) != "00":
+        return d
+    t0 = time.time()
+    resent, relogin = _send_control_once(vid, dsn, data, timeout)
+    _log_control(plain, resent, _frame_kind(plain, data), t0, relogin)
+    resent["mode"] = d.get("mode")
+    return resent
 
 def send_control(opcode, timeout=20):
     """Forge the exact POST /user/vehicle/remoteControl the app sends. timeOut is signed as a
@@ -543,6 +594,9 @@ def send_control(opcode, timeout=20):
                 try: _save_creds(c)
                 except Exception: pass
             break
+    # 0x44 on an authorised account: the T-Box wants the authorisation time first (AUTH_TIME_OP).
+    # Before the re-login below, which on a shared account signs the phone app out.
+    d = _resend_after_auth_time(plain, data, d, vid, dsn, timeout)
     # 0x44 on an old session (#26): a token days old keeps reading telemetry fine but the T-Box
     # refuses every command with 0x44 until the account logs in again. So on a 0x44 from a token
     # older than an hour: log in once (through the login guard) and resend that same frame. 0x44 is

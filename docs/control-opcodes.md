@@ -90,9 +90,37 @@ Known oddities in the decode (see #11):
 - Steering-wheel heat appears twice in the jump table ("left"/"right", indices 24–25 and 36–37) with
   the **same** opcode — likely one physical heater listed twice, not yet confirmed.
 - Jump-table gaps: indices 28–35 are empty stubs that send nothing; 38–45 and 94 are absent.
-- `7801` is a separate sub-permission family, not a `74xx` actuation.
+- `7801` is not a `74xx` actuation: it is the **authorisation-time handshake** for a shared
+  (non-owner) account, see below.
 - Indices 98–99 reuse the lock/unlock opcodes via the BLE-key path (Bluetooth proximity — not
   implemented here; this dashboard is cloud-only).
+
+## `7801` — the authorisation-time handshake (0x44 on a shared account)
+An account the owner shared the car with (CarLinko "sub-permission") has an authorisation window,
+`beginTime` / `endTime` on the `/user/vehicle` object (`"YYYY-MM-DD HH:MM:SS"`, UTC). The T-Box answers
+every `74xx` with `…44` until the app has told it how long that window still has to run. Captured from
+the real app (1.14.10, patched, emulator, 2026-12-22):
+
+    A/C on   741001…  → 74100144     refused, nothing actuated
+    7801…             → 780100       time accepted
+    A/C on   741001…  → 74100100     done (the same command, sent again)
+
+`7801` is built and encrypted exactly like a `74xx` frame (AES-128-ECB, key `A0F47CB6677BE6A3` + the 8
+random bytes, `66` + random + ciphertext). Its plaintext is
+
+    7801 | VIN (17 ASCII) | userId (ASCII) | 00 | seconds left (4 bytes, big-endian)
+
+zero-padded to a 16-byte multiple. Seconds left is `endTime` (UTC) minus the request time; the capture
+matches to within 0.4 s. `carlinko_crypto.build_control_payload()` reproduces the captured ciphertext
+byte for byte (self-test, `7801` case). The app's code for it: `tools/send_vehicle_control_data_utils.dart`
+(`sendAssembledCmd` with `"7801"`) and `subPermissionHandler`, which logs "是子权限但是授权时间为--->null"
+when `endTime` is null.
+
+`server.send_control()` does the same on a 0x44 (`_resend_after_auth_time`): it sends `7801`, and on
+`780100` sends the refused command once more. If the car reports no usable `endTime`, or answers
+anything but `780100`, the 0x44 stands. It runs before the #26 re-login, which on a shared account
+signs the phone app out. Not yet confirmed against a live car; the next real 0x44 shows it in the log
+as a `control` line for `7801` followed by one for the command.
 
 ## To finish the map
 Fire each button at an **awake** car via the dashboard Control tab (it inits `77` first, then
