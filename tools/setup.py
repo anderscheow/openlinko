@@ -101,6 +101,19 @@ def ask_region(c):
     return c
 
 
+def formula_scale(formula):
+    """kPa per raw tyre unit from CarLinko's formula text. Every factor after `data` counts: the
+    Tiggo 8 CSH publishes "data * 0.01777 * 100" (bar x 100 = kPa), and reading only the first
+    number saved 0.01777, so every tyre showed 0 (#28). None when there is no `data * n`."""
+    m = re.search(r"data((?:\s*\*\s*[0-9]*\.?[0-9]+)+)", str(formula or ""))
+    if not m:
+        return None
+    scale = 1.0
+    for n in re.findall(r"[0-9]*\.?[0-9]+", m.group(1)):
+        scale *= float(n)
+    return round(scale, 6)
+
+
 def learn_from_config(c, v):
     """CarLinko publishes the per-model constants this app used to hard-code. Read them off
     `vehicleControlConfig` so a new car configures itself instead of needing hand-calibration."""
@@ -116,9 +129,8 @@ def learn_from_config(c, v):
     # Tyre scale. The platform states it outright, e.g. appKpaFormula = "data * 1.373" -- exactly
     # the number owners of direct-TPMS cars previously had to derive against their own dashboard.
     formula = str(cfg.get("appKpaFormula") or cfg.get("webTirePressureFormula") or "")
-    m = re.search(r"data\s*\*\s*([0-9]*\.?[0-9]+)", formula)
-    if m:
-        scale = float(m.group(1))
+    scale = formula_scale(formula)
+    if scale is not None:
         have = c.get("tpms_scale")
         if have is None:
             c["tpms_scale"] = scale

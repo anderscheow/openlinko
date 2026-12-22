@@ -1091,7 +1091,21 @@ CUR_CODE   = (_CUR.get("code") or "IDR").upper()
 TYRE_UNIT  = (_CC.get("tyre_unit") or "psi").lower()   # tyre display unit: psi | bar | kpa
 # raw tyre byte -> kPa. setup.py writes CarLinko's own appKpaFormula here; the table covers cars
 # whose config doesn't publish one. 1.373 is the J5's, and needs recalibrating on any other car.
-TPMS_SCALE = float(_CC.get("tpms_scale") or KNOWN.get("tpms_scale") or 1.373)
+def _tpms_scale(saved, known):
+    """kPa per raw tyre unit. Real ones sit around 1.2-2. Older setup.py runs saved only the first
+    factor of a chained formula ("data * 0.01777 * 100" -> 0.01777, #28), which reads every tyre as
+    0 psi; that is the bar-per-unit value, so x100 gives kPa back without re-running setup."""
+    for v in (saved, known):
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            continue
+        if 0 < v < 0.1:
+            v *= 100
+        if 0.5 <= v <= 5:
+            return v
+    return 1.373
+TPMS_SCALE = _tpms_scale(_CC.get("tpms_scale"), KNOWN.get("tpms_scale"))
 # --- pack chemistry: decides the 100%-charge advice (LFP wants one regularly, NMC does not) ---
 CHEMISTRY = (_CC.get("chemistry") or KNOWN.get("chemistry") or "lfp").lower()   # lfp | nmc — J5 is LFP
 CHEMISTRY_KNOWN = bool(_CC.get("chemistry") or KNOWN.get("chemistry"))
@@ -2097,7 +2111,7 @@ def alert_summary(data, now, tyre_frame=None):
     if live:
         lr = live_rate(live["pts"])
         rate = round(lr if lr is not None else live["avg"], 1)
-    if _car_charging(dec):
+    if _car_charging(dec) and dec["charge_power"]:      # a 0 is the Chery Q's, not a real rate (#29)
         rate = dec["charge_power"]
     out = {"vehicle": _vehicle(), "updated": dt, "battery": dec.get("battery"),
            "odometer": dec.get("odometer"), "volt12": dec.get("volt12"),
@@ -2152,6 +2166,25 @@ def _summary_inputs():
         except OSError:
             state.append(None)
     return tuple(state)
+
+def apply_car_charging(c, dec):
+    """Overlay the car's own charging flags (b56/b57/b62-63) on the SoC-derived charging block."""
+    cmode = dec.get("charge_mode"); cstate = dec.get("charge_state")
+    c["mode"] = {16: "dc", 1: "ac"}.get(cmode)
+    c["state"] = cstate
+    c["remaining_min"] = dec.get("charge_remain")
+    if _car_charging(dec):
+        c["active"] = True
+        if dec["charge_power"]:
+            c["rate_kw"] = dec["charge_power"]
+            c["rate_source"] = "car"
+        else:
+            # Charging, but b62-63 reads 0: the Chery Q sends 0 there on every charge, and CarLinko's
+            # own app shows 0 kW too (#29). Not a real 0, so keep the SoC-derived rate (or "—").
+            c["rate_source"] = "soc-estimate" if c.get("rate_kw") is not None else None
+    elif c["active"]:
+        c["rate_source"] = "soc-estimate"
+
 
 def summary():
     """Public /api/summary payload.
@@ -2320,17 +2353,8 @@ def _summary():
     # report connector, state and instant power directly (verified on J5 DC + Tiggo 8 AC frames,
     # issue #5). The car flips to "active" the moment the charger starts, before any SoC tick,
     # and analyze() lets it end a session it flagged -- see _live_soc_session().
-    cmode = dec.get("charge_mode"); cstate = dec.get("charge_state")
-    out["charging"]["mode"] = {16: "dc", 1: "ac"}.get(cmode)
-    out["charging"]["state"] = cstate
-    out["charging"]["remaining_min"] = dec.get("charge_remain")
+    apply_car_charging(out["charging"], dec)
     out["charging"]["elapsed_min"] = _charge_elapsed_min(data)
-    if _car_charging(dec):
-        out["charging"]["active"] = True
-        out["charging"]["rate_kw"] = dec["charge_power"]
-        out["charging"]["rate_source"] = "car"
-    elif out["charging"]["active"]:
-        out["charging"]["rate_source"] = "soc-estimate"
     out["wltc_range_km"] = dec.get("wltc_range_km")
     out["trips"] = res.get("trips", [])
     out["outings"] = res.get("outings", [])

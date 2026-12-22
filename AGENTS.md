@@ -35,7 +35,7 @@ tests in the Voltmoss app repository before tagging a relay release.
 Upstream syncs are merge commits (`git merge origin/main`), never a rebase of the fork, and never a
 cherry-pick of a whole feature: a cherry-pick gives the fork its own copy under another SHA, so the commit
 stays on `git log fork/main..origin/main` forever and every later sync conflicts on it again. The fork was
-last merged through upstream `3c5e8ce` on 2026-12-08. Where the fork has a superset of an upstream feature
+last merged through upstream `ccfc814` on 2026-12-22. Where the fork has a superset of an upstream feature
 (car location with its live switch, the #26 relogin with a lock, the summary cache), the merge keeps the
 fork's side, and `git diff <previous merge> <this merge>` should show only what upstream really added.
 Check `grep -c '^_summary_lock' tools/server.py` after a merge: it must be 1. Git merges a second

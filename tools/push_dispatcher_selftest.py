@@ -1035,6 +1035,13 @@ class TelemetryWindowTest(unittest.TestCase):
         p = patch.object(server, "DB", self.db)
         p.start()
         self.addCleanup(p.stop)
+        # server.telemetry() and summary() keep the decoded frames and the answer between calls;
+        # a test must not read the last one's, whatever its timestamps and row count.
+        cache = patch.object(server, "_summary_cache", None)
+        cache.start()
+        self.addCleanup(cache.stop)
+        server._TELE.update(ts=None, n=0, data=[], memo={})
+        self.addCleanup(server._TELE.update, ts=None, n=0, data=[], memo={})
         self.window = dispatch.TelemetryWindow(self.db, server)
         self.checked = []
 
@@ -1093,6 +1100,15 @@ class TelemetryWindowTest(unittest.TestCase):
         self.assertIsNotNone(driving["charge_session"]["cost_exact"])
         self.assertEqual(driving["currency"], "IDR")
         self.assertGreater(len(self.checked), 40)
+
+    def test_a_car_that_reports_charging_at_zero_kw_has_no_zero_rate(self):
+        # The Chery Q sends charge_state 1 and 0 kW in b62-63 on every charge (#29): charging, but
+        # not a real 0, so neither summary() nor the bounded reader may hand the Live Activity one.
+        ts, odo, battery = 1_780_000_000, 1000, 50
+        self.insert(ts, frame(battery, odo))
+        charging = self.check(ts + 60, frame(battery, odo, charge_state=1, charge_power=0.0))
+        self.assertTrue(charging["charging"])
+        self.assertNotEqual(charging["charge_rate_kw"], 0)
 
     def test_a_charge_the_car_flagged_ends_when_the_car_says_so(self):
         # The SoC detector holds a session open for IDLE_GAP after its last rise; a charge the car
