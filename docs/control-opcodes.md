@@ -111,8 +111,9 @@ random bytes, `66` + random + ciphertext). Its plaintext is
     7801 | VIN (17 ASCII) | userId (ASCII) | 00 | seconds left (4 bytes, big-endian)
 
 zero-padded to a 16-byte multiple. Seconds left is `endTime` (UTC) minus the request time; the capture
-matches to within 0.4 s. `carlinko_crypto.build_control_payload()` reproduces the captured ciphertext
-byte for byte (self-test, `7801` case). The app's code for it: `tools/send_vehicle_control_data_utils.dart`
+matches to within 0.4 s. `carlinko_crypto.build_control_payload()` reproduced the captured ciphertext
+byte for byte when checked by hand; that capture carries the owner's VIN and user id, so it is not in
+the repo and no self-test pins the `7801` bytes against it. The app's code for it: `tools/send_vehicle_control_data_utils.dart`
 (`sendAssembledCmd` with `"7801"`) and `subPermissionHandler`, which logs "是子权限但是授权时间为--->null"
 when `endTime` is null.
 

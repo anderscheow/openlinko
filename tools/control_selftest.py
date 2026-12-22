@@ -228,8 +228,10 @@ class ThroughTheRealPost(unittest.TestCase):
 class AuthTimeHandshake(unittest.TestCase):
     """A 0x44 on an authorised account: hand the T-Box the seconds left on the authorisation (`7801`),
     and on its `780100` send the refused command again. Captured from app 1.14.10 on 2026-12-22
-    (A/C on -> 74100144, 7801 -> 780100, A/C on -> 74100100); the 7801 layout is pinned against that
-    capture's ciphertext in carlinko_crypto's own self-test."""
+    (A/C on -> 74100144, 7801 -> 780100, A/C on -> 74100100). The frame's bytes were checked against
+    that capture's ciphertext by hand; the capture carries a real VIN and user id, so it is not in the
+    repo, and these tests only pin that the frame is built to the layout documented in
+    docs/control-opcodes.md."""
     CREDS = {"vehicle_id": "V1", "device_sn": "SN", "user_id": UID, "vehicle": {"vin": VIN}}
 
     def setUp(self):
