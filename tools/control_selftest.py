@@ -253,21 +253,41 @@ class AuthTimeHandshake(unittest.TestCase):
              patch.object(auth, "login") as lg:
             return server.send_control(OP), lg.call_count
 
-    def rebuilt(self, frame, opcode, extra=b"", include_identity=True):
+    def rebuilt(self, frame, opcode, extra=b"", identity=None):
         """The frame the app would send for `opcode`, built again from the random bytes `frame`
         carries. Equal to `frame` means it carries exactly that opcode, (VIN, user id, for a 74xx)
         and `extra` (the repo has the AES encrypt only, so a frame is checked by rebuilding it)."""
         return carlinko_crypto.build_control_payload(opcode, VIN, UID, rand=bytes.fromhex(frame[2:18]),
-                                                     extra=extra, include_identity=include_identity)
+                                                     extra=extra, identity=identity)
 
     def test_a_0x44_is_answered_with_the_time_and_the_same_command_again(self):
         d, logins = self.run_with([REFUSED, AUTH_OK, DONE])
         self.assertEqual(len(self.sent), 3)
-        self.assertEqual(self.sent[1], self.rebuilt(self.sent[1], "7801", b"\x00" + LEFT.to_bytes(4, "big"),
-                                                     include_identity=False))
+        self.assertEqual(self.sent[1], self.rebuilt(self.sent[1], "7801", b"\x00" + LEFT.to_bytes(4, "big")))
         self.assertEqual(self.sent[2], self.rebuilt(self.sent[2], OP))   # the command, as the app sends it
         self.assertEqual(server.control_verdict(OP, d["data"])[1], "00")
         self.assertEqual(logins, 0)                                      # no re-login: the phone stays in
+
+    OWNED = {"endTime": END, "ownerId": 7}
+    OWNER_ID = VIN.encode() + b"\x007\x00" + UID.encode() + b"\x00"
+
+    def test_the_owner_frame_goes_first_and_its_longer_ack_counts(self):
+        ack = {"code": "0000", "data": "x__7801000010E4"}             # as a Tiggo 7 answered it
+        d, _ = self.run_with([REFUSED, ack, DONE], vehicle=self.OWNED)
+        self.assertEqual(len(self.sent), 3)
+        self.assertEqual(self.sent[1], self.rebuilt(self.sent[1], "7801", b"\x00" + LEFT.to_bytes(4, "big"),
+                                                     identity=self.OWNER_ID))
+        self.assertEqual(server.control_verdict(OP, d["data"])[1], "00")
+
+    def test_a_car_that_refuses_the_owner_frame_gets_the_older_one(self):
+        no = {"code": "0000", "data": "x__780102000000"}
+        d, _ = self.run_with([REFUSED, no, AUTH_OK, DONE], vehicle=self.OWNED)
+        self.assertEqual(self.sent[2], self.rebuilt(self.sent[2], "7801", b"\x00" + LEFT.to_bytes(4, "big")))
+        self.assertEqual(server.control_verdict(OP, d["data"])[1], "00")
+        self.sent.clear()
+        d, _ = self.run_with([REFUSED, no, no], vehicle=self.OWNED)
+        self.assertEqual(len(self.sent), 3)                           # both refused: no resend
+        self.assertEqual(server.control_verdict(OP, d["data"])[1], "44")
 
     def test_the_resend_keeps_the_mode_the_command_first_went_out_in(self):
         d, _ = self.run_with([REFUSED, AUTH_OK, DONE])
@@ -312,7 +332,7 @@ class AuthTimeHandshake(unittest.TestCase):
         creds = {**self.CREDS, "vehicle": {}}
         with patch.object(server, "_creds", return_value=creds), \
              patch.object(server, "_vehicle_raw", return_value={"endTime": END}):
-            self.assertIsNone(server._auth_time_frame(now=NOW))
+            self.assertEqual(server._auth_time_frames(now=NOW), [])
 
     def test_a_done_command_never_asks_for_the_time(self):
         d, _ = self.run_with([DONE])

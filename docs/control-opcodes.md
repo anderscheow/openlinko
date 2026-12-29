@@ -106,40 +106,22 @@ the real app (1.14.10, patched, emulator, 2026-12-22):
     A/C on   741001…  → 74100100     done (the same command, sent again)
 
 `7801` is encrypted exactly like a `74xx` frame (AES-128-ECB, key `A0F47CB6677BE6A3` + the 8 random
-bytes, `66` + random + ciphertext) — **but, unlike a `74xx` actuation, its plaintext carries no VIN or
-userId.** Its plaintext is just
+bytes, `66` + random + ciphertext), zero-padded to a 16-byte multiple. There are two plaintexts:
 
-    7801 | 00 | seconds left (4 bytes, big-endian)
+    7801 | VIN 00 | ownerId 00 | userId 00 | 00 | seconds left (4 bytes, big-endian)   first tries
+    7801 | VIN | userId | 00 | seconds left (4 bytes, big-endian)                      later tries
 
-zero-padded to a 16-byte multiple. Seconds left is `endTime` (UTC) minus the request time.
+The ids are ASCII and `ownerId` comes from `/user/vehicle`; seconds left is `endTime` (UTC) minus now.
+The second form is what 1.14.10 was captured sending. The first is from app 1.15.0
+(`assembledSendData()`, `0x896ab4`-`0x896b48`, chosen while `subAuthResendCount <= 1`). Its separators
+print as `""` in Blutter output but are NUL bytes: confirmed on a Tiggo 7 on 2026-12-29, which answered
+the second form, and the first without the NULs, with `780101…` / `780102…`, and the first with them
+with `7801000010E4`. The app accepts any reply starting `780100` (`getSubPermissionResult()`).
 
-This was wrong in an earlier version of this doc and of `carlinko_crypto.build_control_payload()`,
-which built the `7801` frame the same way as a `74xx` frame — `7801 | VIN (17 ASCII) | userId (ASCII)
-| 00 | seconds left` — on the mistaken assumption that `7801` followed the `74xx` layout. That extra
-VIN/userId made the frame longer than the T-Box expects for opcode `7801`; the T-Box reads it as
-malformed and refuses it, replying with the time-accepted check's 3rd byte as `01` instead of `00`
-(confirmed on production, 2026-12-29: `control 741001 -> 74100144`, `7801 -> 780101000000` three times
-running — note the 3rd byte, `01`, not `00` — so `_auth_time_accepted()` never sees acceptance and the
-original `74xx` command is never resent; the account was a shared, non-owner one, exactly where this
-handshake is needed). This was the actual cause of persistent 0x44 ("no operation permission") on
-shared accounts even after the `7801` handshake had been added.
+An earlier version of this page said the frame carries no VIN or userId. That was a misreading.
 
-Corrected 2026-12-29 by decompiling app **1.15.0** (arm64-v8a) with [Blutter](https://github.com/worawit/blutter):
-`SendVehicleControlDataUtils.assembledSendData()` computes the seconds-left hex and calls
-`sendAssembledCmd(opcode: "7801", addTerminator: true, splicingHex: "00" + secondsLeftHex)`
-(`tools/send_vehicle_control_data_utils.dart` in the decompiled Dart, function at native offset
-`0x896b58`–`0x896ba0`); `sendAssembledCmd()` (offset `0x897a6c`) builds the plaintext as exactly
-`opcode + hexSplice + terminator` — no VIN/userId field anywhere in that path. The vin/userId/
-controlType/ownerId values logged earlier in the same function (`"发送车控数据--->vin:..."`) feed only a
-debug log call, never the encrypted payload. The app's own accept-check,
-`VehicleControlResponseHandle.getSubPermissionResult()` (offset `0x896068`), is `hexList[0]=="78" &&
-hexList[1]=="01" && hexList[2]=="00"` — the same strict 3-byte check as `server.py`'s
-`_auth_time_accepted()`; the two were never in disagreement, only the request each one validates was.
-`carlinko_crypto.build_control_payload()` now takes `include_identity=False` for the `7801` case so
-the frame matches: `7801 | 00 | seconds left`, nothing else.
-
-`server.send_control()` does the same on a 0x44 (`_resend_after_auth_time`): it sends `7801`, and on
-`780100` sends the refused command once more. If the car reports no usable `endTime`, or answers
+`server.send_control()` does the same on a 0x44 (`_resend_after_auth_time`): it sends `7801`
+(owner form, then the older one), and on `780100…` sends the refused command once more. If the car reports no usable `endTime`, or answers
 anything but `780100`, the 0x44 stands. It runs before the #26 re-login, which on a shared account
 signs the phone app out.
 
