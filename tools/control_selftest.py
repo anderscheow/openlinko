@@ -253,17 +253,18 @@ class AuthTimeHandshake(unittest.TestCase):
              patch.object(auth, "login") as lg:
             return server.send_control(OP), lg.call_count
 
-    def rebuilt(self, frame, opcode, extra=b""):
+    def rebuilt(self, frame, opcode, extra=b"", include_identity=True):
         """The frame the app would send for `opcode`, built again from the random bytes `frame`
-        carries. Equal to `frame` means it carries exactly that opcode, VIN, user id and `extra`
-        (the repo has the AES encrypt only, so a frame is checked by rebuilding it)."""
+        carries. Equal to `frame` means it carries exactly that opcode, (VIN, user id, for a 74xx)
+        and `extra` (the repo has the AES encrypt only, so a frame is checked by rebuilding it)."""
         return carlinko_crypto.build_control_payload(opcode, VIN, UID, rand=bytes.fromhex(frame[2:18]),
-                                                     extra=extra)
+                                                     extra=extra, include_identity=include_identity)
 
     def test_a_0x44_is_answered_with_the_time_and_the_same_command_again(self):
         d, logins = self.run_with([REFUSED, AUTH_OK, DONE])
         self.assertEqual(len(self.sent), 3)
-        self.assertEqual(self.sent[1], self.rebuilt(self.sent[1], "7801", b"\x00" + LEFT.to_bytes(4, "big")))
+        self.assertEqual(self.sent[1], self.rebuilt(self.sent[1], "7801", b"\x00" + LEFT.to_bytes(4, "big"),
+                                                     include_identity=False))
         self.assertEqual(self.sent[2], self.rebuilt(self.sent[2], OP))   # the command, as the app sends it
         self.assertEqual(server.control_verdict(OP, d["data"])[1], "00")
         self.assertEqual(logins, 0)                                      # no re-login: the phone stays in

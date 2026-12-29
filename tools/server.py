@@ -481,23 +481,41 @@ def _user_id():
 def _control_data(opcode, extra=b""):
     """74xx actuation commands must be AES-encrypted: the CarLinko T-Box firmware (>= 2.3.1_051A01R,
     ~Nov 2026) rejects a plain 74xxyy frame with a bare '__7404'. Init commands (2301/24/77) stay
-    plain. The scheme (reversed from app 1.14.10) lives in carlinko_crypto; it embeds VIN + userId.
+    plain. The scheme (reversed from app 1.14.10) lives in carlinko_crypto; a 74xx frame embeds
+    VIN + userId, a `7801` frame does not (see below).
 
     Applies to every model: verified on the Jaecoo J5 (051A01R) and, byte for byte against the
     app's own frames, on a Chery Tiggo 7 CSH PHEV (050F01R, upstream #18); this fork's own Tiggo 7
     CSH answered an encrypted '741001' with '__74100100' where plain got '__7404' (2026-11-13). The
     app 1.14.10 encrypts for all cars. send_control() still falls back to plain if a car rejects the
-    encrypted frame, for any firmware that was never updated. The `7801` authorisation-time frame is
-    encrypted the same way, with its time field as `extra` (see _auth_time_frame)."""
+    encrypted frame, for any firmware that was never updated.
+
+    The `7801` authorisation-time frame is encrypted the same way, with its time field as `extra`
+    (see _auth_time_frame), but — unlike a 74xx actuation — carries no VIN or userId: confirmed
+    2026-12-29 via Blutter decompile of app 1.15.0's `SendVehicleControlDataUtils.assembledSendData`
+    / `sendAssembledCmd`, whose 7801 plaintext is just `7801` + `extra`. Our frame used to include
+    VIN + userId here too (copied from the 74xx shape); the T-Box reads that as malformed and
+    refuses it, so the reply's 3rd byte comes back `01` instead of `00` (`_auth_time_accepted`
+    never sees acceptance) and the original 74xx command is never resent — this was the actual
+    cause of the 0x44 loop on shared (non-owner) accounts. Hence `include_identity=False` below.
+    userId is no longer required for a 7801 frame (it is not used to build it), but a selected
+    car's VIN still is, kept only as the existing "is a car selected at all" precondition — it is
+    passed through to build_control_payload but ignored there."""
     if not opcode.lower().startswith(("74", "7801")):
         return opcode
+    is_auth_time = opcode.lower().startswith("7801")
     v = _creds().get("vehicle") or {}
     vin = (v.get("vin") or "")
     try:
         import carlinko_crypto
-        uid = _user_id()
-        if vin and vin != "—" and uid:
-            return carlinko_crypto.build_control_payload(opcode, vin, uid, extra=extra)
+        if is_auth_time:
+            if vin and vin != "—":
+                return carlinko_crypto.build_control_payload(opcode, vin, _user_id(), extra=extra,
+                                                               include_identity=False)
+        else:
+            uid = _user_id()
+            if vin and vin != "—" and uid:
+                return carlinko_crypto.build_control_payload(opcode, vin, uid, extra=extra)
     except Exception as e:
         import sys; print("control encrypt failed:", e, file=sys.stderr)
     return opcode   # fall back to plain (fails visibly with __7404) rather than crash
