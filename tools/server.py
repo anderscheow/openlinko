@@ -478,11 +478,10 @@ def _user_id():
             pass
     return str(uid or "")
 
-def _control_data(opcode, extra=b""):
+def _control_data(opcode, extra=b"", owner=None):
     """74xx actuation commands must be AES-encrypted: the CarLinko T-Box firmware (>= 2.3.1_051A01R,
     ~Nov 2026) rejects a plain 74xxyy frame with a bare '__7404'. Init commands (2301/24/77) stay
-    plain. The scheme (reversed from app 1.14.10) lives in carlinko_crypto; a 74xx frame embeds
-    VIN + userId, a `7801` frame does not (see below).
+    plain. The scheme (reversed from app 1.14.10) lives in carlinko_crypto and embeds VIN + userId.
 
     Applies to every model: verified on the Jaecoo J5 (051A01R) and, byte for byte against the
     app's own frames, on a Chery Tiggo 7 CSH PHEV (050F01R, upstream #18); this fork's own Tiggo 7
@@ -490,34 +489,22 @@ def _control_data(opcode, extra=b""):
     app 1.14.10 encrypts for all cars. send_control() still falls back to plain if a car rejects the
     encrypted frame, for any firmware that was never updated.
 
-    The `7801` authorisation-time frame is encrypted the same way, with its time field as `extra`
-    (see _auth_time_frame), but — unlike a 74xx actuation — carries no VIN or userId: confirmed
-    2026-12-29 via Blutter decompile of app 1.15.0's `SendVehicleControlDataUtils.assembledSendData`
-    / `sendAssembledCmd`, whose 7801 plaintext is just `7801` + `extra`. Our frame used to include
-    VIN + userId here too (copied from the 74xx shape); the T-Box reads that as malformed and
-    refuses it, so the reply's 3rd byte comes back `01` instead of `00` (`_auth_time_accepted`
-    never sees acceptance) and the original 74xx command is never resent — this was the actual
-    cause of the 0x44 loop on shared (non-owner) accounts. Hence `include_identity=False` below.
-    userId is no longer required for a 7801 frame (it is not used to build it), but a selected
-    car's VIN still is, kept only as the existing "is a car selected at all" precondition — it is
-    passed through to build_control_payload but ignored there."""
+    The `7801` authorisation-time frame is encrypted the same way, with its time field as `extra`.
+    With `owner` (the car's ownerId) its identity is VIN, ownerId and userId, each NUL-terminated."""
     if not opcode.lower().startswith(("74", "7801")):
         return opcode
-    is_auth_time = opcode.lower().startswith("7801")
     v = _creds().get("vehicle") or {}
     vin = (v.get("vin") or "")
-    try:
-        import carlinko_crypto
-        if is_auth_time:
-            if vin and vin != "—":
-                return carlinko_crypto.build_control_payload(opcode, vin, _user_id(), extra=extra,
-                                                               include_identity=False)
-        else:
-            uid = _user_id()
-            if vin and vin != "—" and uid:
-                return carlinko_crypto.build_control_payload(opcode, vin, uid, extra=extra)
-    except Exception as e:
-        import sys; print("control encrypt failed:", e, file=sys.stderr)
+    uid = _user_id()
+    if vin and vin != "—" and uid:
+        try:
+            import carlinko_crypto
+            identity = None
+            if owner:
+                identity = b"".join(str(x).encode() + b"\0" for x in (vin, owner, uid))
+            return carlinko_crypto.build_control_payload(opcode, vin, uid, extra=extra, identity=identity)
+        except Exception as e:
+            import sys; print("control encrypt failed:", e, file=sys.stderr)
     return opcode   # fall back to plain (fails visibly with __7404) rather than crash
 
 def _frame_kind(opcode, data):
@@ -529,9 +516,8 @@ def _frame_kind(opcode, data):
     return "plain" if opcode.lower().startswith("74") else "init"
 
 # The T-Box keeps a time window per authorised (non-owner) account and answers a 74xx command with
-# 0x44 until the app has told it how long that window still has to run. The app does so with
-# `7801` + VIN + userId + `00` + the seconds left as 4 big-endian bytes (the `endTime` of
-# /user/vehicle, UTC), gets `780100`, then sends the refused command again, the same frame. Captured
+# 0x44 until the app has told it how long that window still has to run. The app does so with `7801`
+# (see _auth_time_frames), gets `780100`, then sends the refused command again, the same frame. Captured
 # from app 1.14.10 on 2026-12-22: A/C on -> 74100144, 7801 -> 780100, A/C on again -> 74100100.
 AUTH_TIME_OP = "7801"
 
@@ -547,15 +533,24 @@ def _auth_seconds_left(now=None):
     left = int(round(end - (time.time() if now is None else now)))
     return left if 0 < left <= 0xFFFFFFFF else None
 
-def _auth_time_frame(now=None):
-    """The AES `7801` frame for the seconds left, or None when it cannot be built: no time to hand
-    over, or no VIN / user id to encrypt with (_control_data then returns the bare opcode, which the
-    T-Box would read as a different command)."""
+def _auth_time_frames(now=None):
+    """The AES `7801` frames to try, in the app's order; empty when there is no time to hand over or
+    no VIN / user id to encrypt with. App 1.15.0 opens with VIN, ownerId and userId, each
+    NUL-terminated, and falls back to the older VIN + userId (what 1.14.10 was captured sending).
+    Both end in `00` + the seconds left (4 bytes, big-endian). A Tiggo 7 that refused the older form
+    with 01/02 took the owner form on 2026-12-29."""
     left = _auth_seconds_left(now)
     if left is None:
-        return None
-    data = _control_data(AUTH_TIME_OP, extra=b"\x00" + left.to_bytes(4, "big"))
-    return None if data == AUTH_TIME_OP else data
+        return []
+    extra = b"\x00" + left.to_bytes(4, "big")
+    owner = str((_vehicle_raw() or {}).get("ownerId") or "")
+    frames = [_control_data(AUTH_TIME_OP, extra, o) for o in ([owner] if owner else []) + [None]]
+    return [f for f in frames if f != AUTH_TIME_OP]
+
+def _auth_time_accepted(d):
+    """The app's own check: the reply starts `780100`. More bytes may follow (seen: `7801000010E4`)."""
+    return (str(d.get("code")) == "0000"
+            and str(d.get("data") or "").rsplit("__", 1)[-1].startswith(AUTH_TIME_OP + "00"))
 
 def _resend_after_auth_time(plain, data, d, vid, dsn, timeout):
     """The app's own answer to a 0x44 (see AUTH_TIME_OP): hand the T-Box the authorisation time, and
@@ -564,13 +559,19 @@ def _resend_after_auth_time(plain, data, d, vid, dsn, timeout):
     a full verdict where nothing was actuated, so the resend cannot double a command."""
     if not _refused_44(plain, d):
         return d
-    frame = _auth_time_frame()
-    if frame is None:
-        return d
-    t0 = time.time()
-    ack, relogin = _send_control_once(vid, dsn, frame, timeout)
-    _log_control(AUTH_TIME_OP, ack, "enc", t0, relogin)
-    if str(ack.get("code")) != "0000" or _ack_status(AUTH_TIME_OP, ack) != "00":
+    for frame in _auth_time_frames():
+        t0 = time.time()
+        try:
+            ack, relogin = _send_control_once(vid, dsn, frame, timeout)
+        except Exception as e:                       # the 0x44 stands; the re-login may still help
+            LOG.warning("control %s: no answer (%s)", AUTH_TIME_OP, str(e)[:160])
+            return d
+        _log_control(AUTH_TIME_OP, ack, "enc", t0, relogin)
+        if _auth_time_accepted(ack):
+            break
+        if str(ack.get("code")) != "0000":
+            return d
+    else:
         return d
     t0 = time.time()
     resent, relogin = _send_control_once(vid, dsn, data, timeout)
