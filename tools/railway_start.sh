@@ -15,8 +15,15 @@ DATA="${CARLINKO_DATA:-/data}"
 mkdir -p "$DATA"
 
 if [ -n "$CREDS_JSON" ]; then
-  printf '%s' "$CREDS_JSON" > "$DATA/creds.json"
-  chmod 600 "$DATA/creds.json"          # same mode server.py gives it when it writes
+  # Write-then-rename: a direct `>` redirect truncates creds.json in place, so if the previous
+  # instance is still shutting down on this same volume (a Railway redeploy briefly runs old + new
+  # together) and writes its own update to creds.json at the same moment, the two writes can
+  # interleave into a torn file -- part of one JSON object, part of the other, and server.py's
+  # is_configured() then sees neither, so the dashboard asks to log in again like a fresh install.
+  # `mv` on the same filesystem is atomic: a reader always gets one complete file or the other.
+  printf '%s' "$CREDS_JSON" > "$DATA/creds.json.tmp.$$"
+  chmod 600 "$DATA/creds.json.tmp.$$"   # same mode server.py gives it when it writes
+  mv -f "$DATA/creds.json.tmp.$$" "$DATA/creds.json"
   echo "railway_start: wrote $DATA/creds.json from CREDS_JSON"
 elif [ ! -f "$DATA/creds.json" ]; then
   echo "railway_start: WARNING — no CREDS_JSON variable and no $DATA/creds.json in the volume" >&2

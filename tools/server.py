@@ -218,10 +218,7 @@ def web_login(email, password, region="sea", gmaps_key=None, dashboard_password=
     c["email"] = email.strip(); c["password"] = password; c["region"] = region
     if gmaps_key and gmaps_key.strip():
         c["gmaps_key"] = gmaps_key.strip()
-    cpath = os.path.join(_DATA, "creds.json")
-    json.dump(c, open(cpath, "w"), indent=2)
-    try: os.chmod(cpath, 0o600)
-    except Exception: pass
+    _save_creds(c)
     import auth, requests
     auth._C = auth.cfg()
     token = auth.login(manual=True)                        # writes token.txt; raises on bad creds; clears a block
@@ -237,9 +234,7 @@ def web_login(email, password, region="sea", gmaps_key=None, dashboard_password=
             c["vehicle"]["img"] = img                     # web login now captures the render too
             try: os.remove(_CAR_PHOTO)                    # (previously only CLI setup.py did)
             except Exception: pass                        # bust the old car's cached photo
-        json.dump(c, open(cpath, "w"), indent=2)
-        try: os.chmod(cpath, 0o600)
-        except Exception: pass
+        _save_creds(c)
     if dashboard_password and dashboard_password.strip():
         set_dashboard_password(dashboard_password.strip())  # gate the dashboard for public hosting
     _ensure_db()                                           # table exists before the dashboard first loads
@@ -927,11 +922,22 @@ def _gated():
     return (not DEMO) and bool(_creds().get("dash_pw_hash"))   # demo is never gated
 
 def _save_creds(c):
+    """Write-then-rename: a direct `open(cpath, "w")` truncates in place, so two writers racing on
+    the same path (e.g. this instance and the old one still shutting down during a redeploy, both
+    sharing the Railway volume) can interleave and leave a torn file -- part of one writer's JSON,
+    part of the other's, no longer valid at all. `os.replace` is atomic on the same filesystem: a
+    reader always sees either the complete old file or the complete new one, never a mix. This is
+    what caused a real "goes back to initial setup" incident: /data/creds.json ended up as a valid,
+    complete 90-byte `{"session_secret": ...}` object immediately followed by ~1.7 KB of leftover
+    bytes from a different writer's larger JSON (neither interleaved write was corrupt by itself --
+    only the shared, non-atomic path was)."""
     cpath = os.path.join(_DATA, "creds.json")
-    with open(cpath, "w") as f:
+    tmp = cpath + ".tmp.%d" % os.getpid()
+    with open(tmp, "w") as f:
         json.dump(c, f, indent=2)
-    try: os.chmod(cpath, 0o600)
+    try: os.chmod(tmp, 0o600)
     except Exception: pass
+    os.replace(tmp, cpath)
 
 def _session_secret():
     c = _creds()
@@ -4168,10 +4174,7 @@ class H(BaseHTTPRequestHandler):
                                                 "error": "no vehicleImgConfig from CarLinko"}).encode(),
                                "application/json"); return
                 c = _creds(); c.setdefault("vehicle", {})["img"] = img
-                cpath = os.path.join(_DATA, "creds.json")
-                json.dump(c, open(cpath, "w"), indent=2)
-                try: os.chmod(cpath, 0o600)
-                except Exception: pass
+                _save_creds(c)
                 try: os.remove(_CAR_PHOTO)              # force a fresh cache pull
                 except Exception: pass
                 self._send(200, json.dumps({"ok": True}).encode(), "application/json")
@@ -4235,11 +4238,7 @@ class H(BaseHTTPRequestHandler):
                     self._send(200, json.dumps({"ok": False,
                                                 "error": "resync_km must be skip or count"}).encode(),
                                "application/json"); return
-                cpath = os.path.join(_DATA, "creds.json")
-                try:
-                    c = json.load(open(cpath))
-                except Exception:
-                    c = {}
+                c = _creds()
                 if "resync_km" in body:
                     c["resync_km"] = body["resync_km"]
                 if "car_image" in body:                # URL to your own picture; "" clears it and
@@ -4255,9 +4254,7 @@ class H(BaseHTTPRequestHandler):
                         c.pop("car_image", None)
                         try: os.remove(_CAR_PHOTO_OWNER)   # drop the upload with the override;
                         except Exception: pass             # CarLinko's cache is not ours to clear
-                json.dump(c, open(cpath, "w"), indent=2)
-                try: os.chmod(cpath, 0o600)
-                except Exception: pass
+                _save_creds(c)
                 self._send(200, json.dumps({"ok": True, "resync_km": c.get("resync_km", "skip"),
                                             "car_image": c.get("car_image", ""),
                                             "ignored": ignored}).encode(),
