@@ -129,11 +129,24 @@ def encrypt_ecb(key, data):
 # ---- CarLinko payload -------------------------------------------------------
 _FIXED_KEY_HEX = "A0F47CB6677BE6A3"
 
-def build_control_payload(opcode, vin, user_id, rand=None, extra=b""):
+def build_control_payload(opcode, vin, user_id, rand=None, extra=b"", include_identity=True):
     """opcode: hex string like '741001'. Returns the 'data' field for the POST.
-    `extra` is whatever the app appends after VIN + userId before the padding: nothing for a 74xx
-    actuation, `00` + a 4-byte big-endian seconds count for the 7801 authorisation-time frame."""
-    frame = bytes.fromhex(opcode) + str(vin).encode() + str(user_id).encode() + bytes(extra)
+    `extra` is whatever the app appends after the opcode (and, for a 74xx actuation, after VIN +
+    userId) before the padding: nothing for a 74xx actuation, `00` + a 4-byte big-endian seconds
+    count for the 7801 authorisation-time frame.
+
+    `include_identity=False` drops VIN + userId from the frame. Confirmed against app 1.15.0 (via
+    Blutter decompile of `SendVehicleControlDataUtils.assembledSendData`/`sendAssembledCmd`,
+    2026-12-29): the 7801 frame is `7801` + `extra` only, never VIN/userId — unlike every 74xx
+    actuation, which does embed them. Our frame previously included VIN + userId for 7801 too
+    (copied from the 74xx shape), which the T-Box reads as malformed and refuses with the reply's
+    3rd byte `01` instead of `00` (see `_auth_time_accepted`) — the root cause of the 0x44 loop
+    where the 7801 handshake itself never gets accepted, so the original 74xx command is never
+    resent. `include_identity` defaults to True so every existing 74xx caller is unaffected."""
+    frame = bytes.fromhex(opcode)
+    if include_identity:
+        frame += str(vin).encode() + str(user_id).encode()
+    frame += bytes(extra)
     pad = (-len(frame)) % 16
     frame += b"\x00" * pad
     rb = rand if rand is not None else os.urandom(8)
