@@ -113,6 +113,38 @@ final class AdbClient {
         }
     }
 
+    private int pipeId = -1, pipeRemote;
+
+    /**
+     * Opens one long-lived raw shell and keeps it: starting a shell per write costs a visible hitch. After this the
+     * connection belongs to the pipe, so use another AdbClient for shell().
+     */
+    void openPipe(String cmd) throws IOException {
+        pipeId = nextId++;
+        send(OPEN, pipeId, 0, ("exec:" + cmd + "\0").getBytes(StandardCharsets.UTF_8));
+        while (true) {
+            Msg m = read();
+            if (m.a1 != pipeId) continue;
+            if (m.cmd == OKAY) { pipeRemote = m.a0; return; }
+            if (m.cmd == CLSE) throw new IOException("adbd refused exec");
+        }
+    }
+
+    /** Runs one line in the pipe and waits until it is done, so writes never pile up behind the animation. */
+    void pipeRun(String line) throws IOException {
+        send(WRTE, pipeId, pipeRemote, (line + " echo .\n").getBytes(StandardCharsets.UTF_8));
+        boolean acked = false, done = false;
+        while (!acked || !done) {
+            Msg m = read();
+            if (m.a1 != pipeId) continue;
+            if (m.cmd == OKAY) acked = true;
+            else if (m.cmd == WRTE) {
+                send(OKAY, pipeId, pipeRemote, null);
+                for (byte b : m.data) if (b == '\n') done = true;
+            } else if (m.cmd == CLSE) throw new IOException("shell pipe closed");
+        }
+    }
+
     interface Sink { void onData(byte[] b) throws IOException; }
 
     /** Opens a long-running shell command and hands every WRTE payload to sink until the stream closes. */

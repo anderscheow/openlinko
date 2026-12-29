@@ -31,6 +31,8 @@ public class MainActivity extends Activity {
     private final Handler h = new Handler(Looper.getMainLooper());
     private float k = 1f;
     private TextView statusT, statusS, logT, musicT, glow;
+    private Button autoB, lockB;
+    private TextView guardT;
     private View warnRow;
     private final List<View> swatches = new ArrayList<>();
     private final List<Button> effectBtns = new ArrayList<>();
@@ -90,10 +92,11 @@ public class MainActivity extends Activity {
 
     private LinearLayout row(View... vs) {
         LinearLayout r = new LinearLayout(this);
+        r.setBaselineAligned(false);           // else one- and two-line buttons shift and get clipped
         r.setGravity(Gravity.CENTER_VERTICAL);
         for (View v : vs) {
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-            lp.setMargins(dp(3), dp(6), dp(3), 0);
+            lp.setMargins(dp(3), dp(4), dp(3), dp(4));   // equal top and bottom, or centring clips the button
             r.addView(v, lp);
         }
         return r;
@@ -151,6 +154,15 @@ public class MainActivity extends Activity {
         warnRow.setVisibility(View.GONE);
         left.addView(warnRow);
 
+        // ---- car start and overrides
+        LinearLayout au = card(left, "Otomatis", null);
+        autoB = button("", v -> { if (svc() != null) svc().setAuto(!svc().autoOn); refresh(); });
+        lockB = button("", v -> { if (svc() != null) svc().setLock(!svc().lockOn); refresh(); });
+        au.addView(row(autoB, lockB));
+        guardT = text("", 13, MUT, false);
+        guardT.setPadding(0, dp(8), 0, 0);
+        au.addView(guardT);
+
         // ---- palette
         LinearLayout pal = card(left, "Warna", "Tap = transisi mulus · tahan = langsung loncat (kayak bawaan)");
         GridLayout g = new GridLayout(this);
@@ -175,7 +187,7 @@ public class MainActivity extends Activity {
         pal.addView(g);
         pal.addView(text("Kecepatan transisi", 13, MUT, false));
         AmbientService s0 = svc();
-        int trans = s0 == null ? AmbientService.prefs(this).getInt("trans", 90) : s0.transMs;
+        int trans = s0 == null ? AmbientService.prefs(this).getInt("trans", 90) : s0.trans();
         pal.addView(slider(370, 400 - trans, new OnSlide() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean u) { if (u && svc() != null) svc().setTrans(400 - p); }
         }));
@@ -207,7 +219,7 @@ public class MainActivity extends Activity {
         // ---- effects
         LinearLayout ef = card(left, "Efek", "Jalan terus walau app ditutup. Warna dasar = warna yang kamu tap.");
         GridLayout eg = new GridLayout(this);
-        eg.setColumnCount(4);
+        eg.setColumnCount(2);
         for (Effects.Effect e : Effects.ALL) {
             Button x = button(e.name + "\n" + e.desc, v -> { if (svc() != null) svc().startEffect(e.id); refresh(); });
             x.setTag(e.id);
@@ -264,6 +276,11 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private void toggle(Button b, String name, boolean on) {
+        b.setText(name + (on ? ": aktif" : ": mati"));
+        b.setBackground(round(on ? 0xFF1F3B33 : 0xFF22252C, on ? ACC : 0, 12));
+    }
+
     private void refresh() {
         AmbientService s = svc();
         int on = AmbientService.stOn, bri = AmbientService.stBri, col = AmbientService.stColor;
@@ -272,6 +289,10 @@ public class MainActivity extends Activity {
                 + (AmbientService.effectId != null ? "  ·  efek jalan" : ""));
         glow.setBackground(round(0xFF000000 | Amb.rgb(s != null ? s.cur() : col), 0, 20));
         warnRow.setVisibility(AmbientService.stMusic == 1 || AmbientService.stDrive == 1 ? View.VISIBLE : View.GONE);
+        toggle(autoB, "Nyala saat mobil hidup", s != null && s.autoOn);
+        toggle(lockB, "Kunci warna", s != null && s.lockOn);
+        guardT.setText((s != null && s.lockOn ? "Warna dibalikin kalau diganti mobil atau Settings bawaan"
+                : "Ikut warna dari Settings bawaan") + "  ·  override dibetulkan " + AmbientService.fixes + "x");
         int base = s == null ? -1 : s.base();
         for (View v : swatches) {
             int idx = (Integer) v.getTag();

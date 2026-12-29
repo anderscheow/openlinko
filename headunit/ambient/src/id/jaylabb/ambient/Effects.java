@@ -6,15 +6,16 @@ import java.util.Map;
 import java.util.Random;
 
 /**
- * Effects. Each call to next() returns one short chunk (about a second) of writes, run as one script on the
- * head unit, plus how long to wait before asking again. Short chunks keep taps and stop responsive.
+ * Effects. Each call to next() returns a chunk of writes plus how long to wait before asking again. The service plays
+ * it against a running clock, so chunks join without a seam, and can cut it short at any step.
  */
 final class Effects {
     /** What an effect can see: the colour we last sent, the user's base colour and brightness, tempo 0..1, sensors. */
     static final class Ctx {
         int cur = 19, base = 19, bri = 5;
         float tempo = 0.5f;
-        Map<Integer, Integer> sensors;
+        volatile int stepMs = 90;           // average time per colour step in a normal fade
+        volatile Map<Integer, Integer> sensors;
         final Random rnd = new Random();
 
         int sensor(int prop, int def) {
@@ -30,6 +31,13 @@ final class Effects {
         Chunk color(Ctx c, int idx, int after) {
             steps.add(Amb.set(Amb.SET_COLOR, idx, after));
             c.cur = idx;
+            return this;
+        }
+
+        /** The whole way to a colour as one eased fade. */
+        Chunk fade(Ctx c, int target, int stepMs) {
+            steps.addAll(Amb.fade(c.cur, target, stepMs));
+            c.cur = target;
             return this;
         }
 
@@ -57,7 +65,7 @@ final class Effects {
     /** Walk toward target one ring step at a time, at most 'max' steps in this chunk. */
     static void walk(Chunk k, Ctx c, int target, int stepMs, int max) {
         List<Integer> p = Amb.path(c.cur, target);
-        for (int i = 0; i < p.size() && i < max; i++) k.color(c, p.get(i), stepMs);
+        for (int i = 0; i < p.size() && i < max; i++) k.color(c, p.get(i), stepMs == 0 ? 0 : Amb.pace(c.cur, p.get(i), stepMs));
     }
 
     static int stepsFor(int stepMs) { return Math.max(1, 1100 / Math.max(1, stepMs)); }
@@ -78,7 +86,12 @@ final class Effects {
                 Chunk k = new Chunk();
                 int bp = Amb.pos(c.base);
                 if (bp < 0) bp = Amb.pos(19);
-                if (c.cur == target) target = Amb.ringAt(bp + c.rnd.nextInt(13) - 6);
+                if (Amb.path(c.cur, Amb.ringAt(bp)).size() > 8) {      // far off (new base, car override): come home first
+                    target = Amb.ringAt(bp);
+                    return k.fade(c, target, c.stepMs);
+                }
+                if (c.cur == target || Amb.path(target, Amb.ringAt(bp)).size() > 6)
+                    target = Amb.ringAt(bp + c.rnd.nextInt(13) - 6);
                 walk(k, c, target, 0, 1);
                 k.waitMs = (int) lerp(3200, 500, c.tempo);
                 return k;
@@ -87,17 +100,19 @@ final class Effects {
 
         // Breathe: brightness 5 -> 1 -> 5 on the base colour (the car only has 5 levels).
         ALL.add(new Effect("breathe", "Napas", "Terang-redup pelan, warna tetap") {
+            // time at levels 5..1 of a cosine wave, as a share of one breath out: long at the ends, quick in the middle
+            final float[] dwell = {0.46f, 0.19f, 0.16f, 0.19f, 0.46f};
             int lvl = 5, dir = -1;
             @Override void start(Ctx c) { lvl = 5; dir = -1; }
             @Override Chunk next(Ctx c) {
                 Chunk k = new Chunk();
-                if (c.cur != c.base) walk(k, c, c.base, 60, 64);
-                int per = (int) lerp(900, 220, c.tempo);
+                if (c.cur != c.base) k.fade(c, c.base, 60);
+                float half = lerp(4800, 1200, c.tempo);
                 for (int i = 0; i < 2; i++) {
                     lvl += dir;
                     if (lvl <= 1) { lvl = 1; dir = 1; }
                     if (lvl >= 5) { lvl = 5; dir = -1; }
-                    k.bri(lvl, per * (lvl == 1 || lvl == 5 ? 2 : 1));
+                    k.bri(lvl, Math.round(half * dwell[5 - lvl]));
                 }
                 return k;
             }
@@ -109,7 +124,8 @@ final class Effects {
                 Chunk k = new Chunk();
                 int step = (int) lerp(450, 50, c.tempo), p = Amb.pos(c.cur);
                 if (p < 0) p = 0;
-                for (int i = 1; i <= stepsFor(step); i++) k.color(c, Amb.ringAt(p + i), step);
+                for (int i = 1; i <= stepsFor(step); i++)
+                    k.color(c, Amb.ringAt(p + i), Amb.pace(Amb.ringAt(p + i - 1), Amb.ringAt(p + i), step));
                 return k;
             }
         });
@@ -122,9 +138,8 @@ final class Effects {
                 Chunk k = new Chunk();
                 int bp = Amb.pos(c.base) < 0 ? Amb.pos(19) : Amb.pos(c.base);
                 int target = out ? Amb.ringAt(bp + Amb.RING.length / 2) : Amb.ringAt(bp);
-                int step = (int) lerp(400, 60, c.tempo);
-                walk(k, c, target, step, stepsFor(step));
                 if (c.cur == target) { out = !out; k.waitMs = (int) lerp(2500, 600, c.tempo); }
+                else k.fade(c, target, (int) lerp(400, 60, c.tempo));
                 return k;
             }
         });
@@ -146,11 +161,14 @@ final class Effects {
 
         // Speed: teal when parked, through blue and purple to red at 120 km/h.
         ALL.add(new Effect("speed", "Kecepatan", "Teal pas diam, merah makin kencang", Amb.SPEED) {
+            int used = -10;                 // moves only on a change of 2 km/h, or the lamp would twitch between neighbours
+            @Override void start(Ctx c) { used = -10; }
             @Override Chunk next(Ctx c) {
                 Chunk k = new Chunk();
                 int kmh = Math.max(0, c.sensor(Amb.SPEED, 0));
+                if (Math.abs(kmh - used) >= 2 || kmh == 0) used = kmh;
                 int from = Amb.pos(19), span = Amb.RING.length - from; // 19 ... 50, then wraps to 3 (red)
-                int target = Amb.ringAt(from + Math.round(span * Math.min(1f, kmh / 120f)));
+                int target = Amb.ringAt(from + Math.round(span * Math.min(1f, used / 120f)));
                 walk(k, c, target, 120, 8);
                 k.waitMs = k.steps.isEmpty() ? 500 : 0;
                 return k;
@@ -181,10 +199,10 @@ final class Effects {
                     k.bri(5, 0);
                     int p = Amb.pos(c.cur) < 0 ? 0 : Amb.pos(c.cur);
                     for (int i = 1; i <= Amb.RING.length; i++) k.color(c, Amb.ringAt(p + i), 35);
-                    walk(k, c, c.base, 35, 64);
+                    k.fade(c, c.base, 40);
                     k.bri(c.bri, 0);
                 } else if (c.cur != c.base) {
-                    walk(k, c, c.base, 80, 12);
+                    k.fade(c, c.base, 80);
                 } else {
                     k.waitMs = 600;
                 }
@@ -193,6 +211,24 @@ final class Effects {
                 return k;
             }
         });
+    }
+
+    /** No effect running: glide to the base colour and stay there. */
+    static final Effect HOLD = new Effect("hold", "Diam", "") {
+        @Override Chunk next(Ctx c) {
+            Chunk k = new Chunk();
+            if (c.cur != c.base) k.fade(c, c.base, c.stepMs); else k.waitMs = 1000;
+            return k;
+        }
+    };
+
+    /** Car just started: from dim up to the user's level on the base colour. */
+    static Chunk intro(Ctx c) {
+        Chunk k = new Chunk().bri(1, 0);
+        k.steps.add(Amb.set(Amb.SET_ON, 1, 0));
+        k.color(c, c.base, 350);
+        for (int l = 2; l <= c.bri; l++) k.bri(l, 260);
+        return k;
     }
 
     /** Music mode stand-in so the service loop can tell it apart; the lamp writes come from Beat, not from here. */

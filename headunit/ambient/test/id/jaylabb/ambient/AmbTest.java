@@ -76,7 +76,7 @@ public class AmbTest {
                     if (k.steps.isEmpty() && k.waitMs <= 0) good = false;   // would spin
                     dur = Math.max(dur, cd);
                 }
-                boolean bounded = dur <= (e.id.equals("welcome") ? 6000 : 4000);
+                boolean bounded = dur <= (e.id.equals("pingpong") ? 14000 : 6000);   // the player can cut a chunk at any step
                 ok(good && bounded, e.id + " tempo " + tempo + ": values ok, longest chunk " + dur + " ms");
             }
         }
@@ -88,6 +88,36 @@ public class AmbTest {
         Effects.Effect bt = Effects.byId("battery");
         for (int n = 0; n < 20; n++) bt.next(c);
         ok(Amb.pos(c.cur) == Math.round(Amb.pos(1) * 0.746f), "SOC 74.6% between red and green (" + c.cur + ")");
+
+        // fades: arrive, average pace as asked, slower at the ends, never faster than the car can write
+        for (int[] ab : new int[][]{{3, 2}, {19, 45}, {50, 3}, {1, 19}}) {
+            List<Amb.Step> fd = Amb.fade(ab[0], ab[1], 90);
+            int tot = 0, min = 9999;
+            for (Amb.Step st : fd) { tot += st.after; min = Math.min(min, st.after); }
+            ok(fd.get(fd.size() - 1).vals[0] == ab[1] && min >= Amb.MIN_STEP && Math.abs(tot - 90 * fd.size()) <= 0.15 * 90 * fd.size() + 10,
+                    "fade " + ab[0] + " -> " + ab[1] + ": " + fd.size() + " steps, " + tot + " ms, shortest " + min);
+        }
+        ok(Amb.fade(5, 5, 90).isEmpty() && Amb.fade(3, 64, 90).size() == 1, "fade to itself = nothing, to white = one step");
+        c.cur = 3; c.base = 19;
+        Effects.HOLD.next(c);
+        ok(c.cur == 19 && Effects.HOLD.next(c).steps.isEmpty(), "hold glides to base, then rests");
+        c.bri = 4;
+        List<Amb.Step> in = Effects.intro(c).steps;
+        ok(in.get(0).vals[0] == 1 && in.get(1).prop == Amb.SET_ON && in.get(in.size() - 1).vals[0] == 4, "car start: dim, on, up to the user's level");
+        c.bri = 5;
+
+        // guard: two bad reads to act, gives up to once a minute, forgets after a good read
+        Guard gd = new Guard();
+        ok(!gd.check(Guard.COLOR, true, false, 0) && gd.check(Guard.COLOR, true, false, 800), "guard acts on the 2nd bad read");
+        int acts = 1;
+        for (long t = 1600; t < 60_000; t += 800) if (gd.check(Guard.COLOR, true, false, t)) acts++;
+        ok(acts == Guard.TRIES, "a repair that never sticks: " + acts + " tries in the first minute");
+        gd.check(Guard.COLOR, true, true, 60_000);
+        gd.check(Guard.COLOR, true, false, 60_800);
+        ok(gd.check(Guard.COLOR, true, false, 61_600), "after a good read the guard is quick again");
+        gd.check(Guard.BRI, true, false, 0);
+        gd.check(Guard.BRI, false, false, 800);
+        ok(!gd.check(Guard.BRI, true, false, 1600), "a read during our own write does not count");
 
         // hue helpers
         ok(Amb.nearestHue(0) == 3 || Amb.hue(Amb.nearestHue(0)) < 15 || Amb.hue(Amb.nearestHue(0)) > 345, "hue 0 -> a red (" + Amb.nearestHue(0) + ")");

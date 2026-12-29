@@ -29,8 +29,9 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Owns the one ADB link to the head unit's own adbd (127.0.0.1:5555) and a single car thread that runs
- * one-off jobs (tap a colour, brightness, probes) first and effect chunks in between.
+ * Owns the ADB link to the head unit's own adbd (127.0.0.1:5555). The painter thread plays jobs and effects on a running
+ * clock; the keeper thread reads the lamp and the key, brings the light back when the car starts, and puts our colour
+ * back when the car changes it.
  */
 public class AmbientService extends Service {
     static final String CHANNEL = "amb";
@@ -41,6 +42,7 @@ public class AmbientService extends Service {
     static volatile int stOn = -1, stBri = -1, stColor = -1, stMusic = -1, stDrive = -1;
     static volatile String effectId = null;
     static volatile String musicInfo = "";
+    static volatile int key = -1, fixes = 0;
     static final LinkedList<String> LOG = new LinkedList<>();
 
     interface Job { void run(Car car) throws Exception; }
@@ -51,7 +53,16 @@ public class AmbientService extends Service {
     private Effects.Effect effect;
     private volatile boolean quit;
     private Thread thread;
-    volatile int transMs = 90;
+    volatile boolean lockOn, autoOn;      // hold our colour against the car; light up at car start
+    private volatile boolean want = true;  // lamp should be lit
+    private volatile Car car;
+    private volatile int gen;              // bumped to cut the chunk being played
+    private volatile int sentColor = -1, sentBri = -1;
+    private volatile long colorAt, briAt, forceUntil;
+    private boolean awake;                 // keeper thread only
+    private long due;                      // painter thread only
+    private Thread keeper;
+    private final Guard guard = new Guard();
     private final java.util.LinkedHashMap<Integer, Integer> musicQ = new java.util.LinkedHashMap<>();
     private final MusicTap tap = new MusicTap();
     private final android.os.Handler main = new android.os.Handler(android.os.Looper.getMainLooper());
@@ -66,7 +77,9 @@ public class AmbientService extends Service {
         ctx.base = p.getInt("base", 19);
         ctx.bri = p.getInt("bri", 5);
         ctx.tempo = p.getFloat("tempo", 0.5f);
-        transMs = p.getInt("trans", 90);
+        ctx.stepMs = p.getInt("trans", 90);
+        lockOn = p.getBoolean("lock", true);
+        autoOn = p.getBoolean("auto", true);
         beat.sens = p.getFloat("sens", 0.5f);
         NotificationManager nm = getSystemService(NotificationManager.class);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Ambient", NotificationManager.IMPORTANCE_MIN));
@@ -74,7 +87,11 @@ public class AmbientService extends Service {
                 .setSmallIcon(android.R.drawable.ic_menu_view)
                 .setContentTitle("Ambient").setContentText("Lampu ambient siap").build());
         thread = new Thread(this::loop, "amb-car");
+        String saved = p.getString("effect", null);
+        if (saved != null) startEffect(saved);
         thread.start();
+        keeper = new Thread(this::keep, "amb-keep");
+        keeper.start();
     }
 
     @Override public int onStartCommand(Intent i, int flags, int id) { return START_STICKY; }
@@ -84,6 +101,11 @@ public class AmbientService extends Service {
     @Override public void onDestroy() {
         quit = true;
         synchronized (lock) { lock.notifyAll(); }
+        keeper.interrupt();
+        main.removeCallbacks(musicWatch);
+        tap.stop();
+        Car c = car;
+        if (c != null) c.close();
         I = null;
         super.onDestroy();
     }
@@ -101,35 +123,50 @@ public class AmbientService extends Service {
         synchronized (lock) { jobs.add(j); lock.notifyAll(); }
     }
 
-    /** Tap on a swatch: becomes the base colour; with no effect running, walk there smoothly. */
-    void pickColor(int idx) {
+    /** Drop the rest of the chunk being played; the effect plans again from the colour showing now. */
+    private void replan() {
+        synchronized (lock) { gen++; lock.notifyAll(); }
+    }
+
+    private void setBase(int idx) {
         ctx.base = idx;
         prefs(this).edit().putInt("base", idx).apply();
-        if (effect == null) post(car -> {
-            car.ensureOn(ctx);
-            List<Amb.Step> s = new ArrayList<>();
-            for (int v : Amb.path(ctx.cur, idx)) s.add(Amb.set(Amb.SET_COLOR, v, transMs));
-            car.run(s);
-            ctx.cur = idx;
-        });
+    }
+
+    /** Tap on a swatch: becomes the base colour, and whatever runs glides there. */
+    void pickColor(int idx) {
+        setBase(idx);
+        lightUp();
+        replan();
     }
 
     /** Same pick but one write, like the stock tap: for comparing in the car. */
     void jumpColor(int idx) {
-        ctx.base = idx;
-        prefs(this).edit().putInt("base", idx).apply();
-        post(car -> { car.ensureOn(ctx); car.run(one(Amb.set(Amb.SET_COLOR, idx, 0))); ctx.cur = idx; });
+        setBase(idx);
+        lightUp();
+        post(car -> car.write(Amb.set(Amb.SET_COLOR, idx, 0)));
     }
 
     void setBri(int lvl) {
         ctx.bri = lvl;
         prefs(this).edit().putInt("bri", lvl).apply();
-        post(car -> car.run(one(Amb.set(Amb.SET_BRI, lvl, 0))));
+        post(car -> car.write(Amb.set(Amb.SET_BRI, lvl, 0)));
     }
 
-    void setTempo(float t) { ctx.tempo = t; prefs(this).edit().putFloat("tempo", t).apply(); }
+    void setTempo(float t) { ctx.tempo = t; prefs(this).edit().putFloat("tempo", t).apply(); replan(); }
 
-    void setTrans(int ms) { transMs = ms; prefs(this).edit().putInt("trans", ms).apply(); }
+    void setTrans(int ms) { ctx.stepMs = ms; prefs(this).edit().putInt("trans", ms).apply(); }
+
+    int trans() { return ctx.stepMs; }
+
+    void setLock(boolean on) { lockOn = on; prefs(this).edit().putBoolean("lock", on).apply(); }
+
+    void setAuto(boolean on) { autoOn = on; prefs(this).edit().putBoolean("auto", on).apply(); }
+
+    private void lightUp() {
+        want = true;
+        if (stOn != 1) post(car -> car.write(Amb.set(Amb.SET_ON, 1, 0)));
+    }
 
     void startEffect(String id) {
         Effects.Effect e = "music".equals(id) ? Effects.MUSIC : Effects.byId(id);
@@ -139,16 +176,13 @@ public class AmbientService extends Service {
             effect = e;
             effectId = e == null ? null : e.id;
             if (e != null) e.start(ctx);
+            gen++;
             lock.notifyAll();
         }
+        prefs(this).edit().putString("effect", effectId).apply();
         log(this, e == null ? "efek berhenti" : "efek: " + e.name);
-        if (e == null) post(car -> {   // back to the user's colour and brightness
-            List<Amb.Step> s = new ArrayList<>();
-            for (int v : Amb.path(ctx.cur, ctx.base)) s.add(Amb.set(Amb.SET_COLOR, v, transMs));
-            s.add(Amb.set(Amb.SET_BRI, ctx.bri, 0));
-            car.run(s);
-            ctx.cur = ctx.base;
-        });
+        if (e != null) lightUp();
+        post(car -> car.write(Amb.set(Amb.SET_BRI, ctx.bri, 0)));   // an effect may have left it elsewhere
     }
 
     void setSens(float v) { beat.sens = v; prefs(this).edit().putFloat("sens", v).apply(); }
@@ -158,16 +192,12 @@ public class AmbientService extends Service {
         beat.cur = ctx.cur;
         beat.bri = -1;
         post(car -> {
-            if (stMusic == 1 || stDrive == 1) {
-                List<Amb.Step> s = new ArrayList<>();
-                s.add(Amb.merge(Amb.SET_MUSIC, Amb.SET_DRIVE));
-                s.add(Amb.set(Amb.SET_MUSIC, 2, 0));
-                s.add(Amb.set(Amb.SET_DRIVE, 2, 0));
-                car.run(s);
-            }
+            if (stMusic == 1 || stDrive == 1) unlink(car);
             String g = car.sh("pm grant " + getPackageName() + " android.permission.RECORD_AUDIO 2>&1").trim();
             if (!g.isEmpty()) log(this, "pm grant: " + g);
             main.post(() -> {
+                if (effect != Effects.MUSIC) return;
+                main.removeCallbacks(musicWatch);
                 String err = tap.start(this::onFrame);
                 log(this, err == null ? "musik: mendengarkan (" + tap.rateMilliHz / 1000 + " frame/detik)"
                         : "musik: Visualizer gagal: " + err);
@@ -211,20 +241,20 @@ public class AmbientService extends Service {
         }
     }
 
-    void unlinkModes() {
-        post(car -> {
-            List<Amb.Step> s = new ArrayList<>();
-            s.add(Amb.merge(Amb.SET_MUSIC, Amb.SET_DRIVE));
-            s.add(Amb.set(Amb.SET_MUSIC, 2, 0));
-            s.add(Amb.set(Amb.SET_DRIVE, 2, 0));
-            car.run(s);
-            log(this, "link musik & drive mode dimatikan");
-        });
+    void unlinkModes() { post(this::unlink); }
+
+    private void unlink(Car car) throws IOException {
+        car.write(Amb.merge(Amb.SET_MUSIC, Amb.SET_DRIVE));
+        car.write(Amb.set(Amb.SET_MUSIC, 2, 0));
+        car.write(Amb.set(Amb.SET_DRIVE, 2, 0));
+        log(this, "link musik & drive mode dimatikan");
     }
 
-    void power(boolean on) { post(car -> car.run(one(Amb.set(Amb.SET_ON, on ? 1 : 2, 0)))); }
-
-    static List<Amb.Step> one(Amb.Step s) { List<Amb.Step> l = new ArrayList<>(); l.add(s); return l; }
+    void power(boolean on) {
+        want = on;
+        post(car -> car.write(Amb.set(Amb.SET_ON, on ? 1 : 2, 0)));
+        replan();
+    }
 
     // ---- probes ----------------------------------------------------------------------------------------------
 
@@ -235,19 +265,18 @@ public class AmbientService extends Service {
             car.sh("true");
             long rt = SystemClock.elapsedRealtime() - t0;
             int c = car.read(Amb.ST_COLOR).getOrDefault(Amb.ST_COLOR, ctx.cur);
-            List<Amb.Step> s = new ArrayList<>();
-            for (int i = 0; i < 20; i++) s.add(Amb.set(Amb.SET_COLOR, c, 0));
             t0 = SystemClock.elapsedRealtime();
-            car.run(s);
+            for (int i = 0; i < 20; i++) car.write(Amb.set(Amb.SET_COLOR, c, 0));
             long all = SystemClock.elapsedRealtime() - t0;
-            log(this, "LATENSI: adb bolak-balik " + rt + " ms, 1x tulis lshal ~" + (all - rt) / 20 + " ms (20x = " + all + " ms)");
+            log(this, "LATENSI: adb bolak-balik " + rt + " ms, 1x tulis ~" + all / 20 + " ms (20x = " + all + " ms)");
         });
     }
 
     /** Walk 12 ring steps at 200/100/50/0 ms, reading the colour feedback after every write, then come back. */
     void probeRate() {
-        synchronized (lock) { effect = null; effectId = null; }
+        startEffect(null);
         post(car -> {
+            colorAt = SystemClock.elapsedRealtime() + 60_000;   // keep the guard out of the test
             int start = car.read(Amb.ST_COLOR).getOrDefault(Amb.ST_COLOR, ctx.cur);
             int[] delays = {200, 100, 50, 0};
             for (int d : delays) {
@@ -272,118 +301,264 @@ public class AmbientService extends Service {
                 log(this, "RATE " + d + " ms: " + ms + " ms total, feedback nangkap " + hit + "/12, akhir=" + last
                         + " (target " + sent.get(11) + ")" + (last == sent.get(11) ? " OK" : " MELESET"));
                 log(this, "  kirim " + sent + "  fb " + fb);
-                List<Amb.Step> back = new ArrayList<>();
-                back.add(Amb.set(Amb.SET_COLOR, start, 800));
-                car.run(back);
+                car.write(Amb.set(Amb.SET_COLOR, start, 0));
+                colorAt += 60_000;
+                Thread.sleep(800);
             }
-            ctx.cur = start;
+            car.write(Amb.set(Amb.SET_COLOR, start, 0));
             log(this, "RATE selesai. Lihat juga di mobil: di jeda mana warnanya masih kelihatan mulus?");
         });
     }
 
-    // ---- car thread ------------------------------------------------------------------------------------------
+    // ---- painter ---------------------------------------------------------------------------------------------
 
     private void loop() {
-        long backoff = 2000;
+        long backoff = 1000;
         while (!quit) {
-            AdbClient c = null;
+            Car c = null;
             try {
                 link = "menghubungkan";
-                c = new AdbClient("127.0.0.1", 5555, 8000);
-                c.connect(loadOrCreateKey(getFilesDir()), "ambient@headunit", null);
-                c.timeout(30_000);
-                Car car = new Car(c);
-                link = car.root ? "tersambung (root)" : "tersambung (su)";
-                log(this, "ADB " + link);
-                backoff = 2000;
-                refresh(car, true);
-                long lastRefresh = SystemClock.elapsedRealtime();
-                while (!quit) {
-                    Job j;
-                    Effects.Effect e;
-                    synchronized (lock) {
-                        j = jobs.poll();
-                        e = effect;
-                        if (j == null && e == null) {
-                            lock.wait(3000);
-                            j = jobs.poll();
-                            e = effect;
-                        }
-                    }
-                    if (j != null) {
-                        try { j.run(car); } catch (IOException io) { throw io; } catch (Exception ex) { log(this, "gagal: " + ex); }
-                        continue;
-                    }
-                    if (e == Effects.MUSIC) {
-                        List<Amb.Step> s = new ArrayList<>();
-                        synchronized (lock) {
-                            for (Map.Entry<Integer, Integer> m : musicQ.entrySet()) s.add(Amb.set(m.getKey(), m.getValue(), 0));
-                            musicQ.clear();
-                            if (s.isEmpty() && jobs.isEmpty() && effect == e) lock.wait(40);
-                        }
-                        if (!s.isEmpty()) car.run(s);
-                    } else if (e != null) {
-                        if (e.sensors.length > 0) ctx.sensors = car.read(e.sensors);
-                        Effects.Chunk k = e.next(ctx);
-                        if (!k.steps.isEmpty()) car.run(k.steps);
-                        if (k.waitMs > 0) synchronized (lock) { if (jobs.isEmpty() && effect == e) lock.wait(k.waitMs); }
-                    }
-                    if (SystemClock.elapsedRealtime() - lastRefresh > (e == null ? 3000 : 8000)) {
-                        refresh(car, e == null);
-                        lastRefresh = SystemClock.elapsedRealtime();
-                    }
-                }
+                c = new Car();
+                link = c.root ? "tersambung (root)" : "tersambung (su)";
+                log(this, "ADB " + link + (c.piped ? "" : ", tanpa pipa"));
+                backoff = 1000;
+                car = c;
+                paint(c);
             } catch (InterruptedException ie) {
                 return;
             } catch (Exception ex) {
+                if (quit) return;
                 link = "putus: " + ex.getMessage();
                 log(this, "ADB " + link);
             } finally {
+                car = null;
                 if (c != null) c.close();
             }
             try { Thread.sleep(backoff); } catch (InterruptedException ie) { return; }
-            backoff = Math.min(30_000, backoff * 2);
+            backoff = Math.min(8000, backoff * 2);     // stay eager: after boot adbd may come up later than we do
         }
     }
 
-    /** Read the lamp state. When idle, follow a colour changed elsewhere (stock Settings, voice). */
-    private void refresh(Car car, boolean adopt) throws IOException {
-        Map<Integer, Integer> m = car.read(Amb.ST_ON, Amb.ST_BRI, Amb.ST_COLOR, Amb.ST_MUSIC, Amb.ST_DRIVE);
+    private void paint(Car c) throws Exception {
+        due = SystemClock.elapsedRealtime();
+        while (!quit) {
+            if (c.dead) throw new IOException("link tutup");
+            Job j;
+            Effects.Effect e;
+            int g;
+            synchronized (lock) {
+                j = jobs.poll();
+                e = effect == null ? Effects.HOLD : effect;
+                g = gen;
+                // key off: no writes, so the car can go to sleep. Welcome is the exception, its door opens then.
+                boolean rest = !c.seen || !want || key == 0 && !"welcome".equals(e.id);
+                if (j == null && rest) { lock.wait(300); continue; }
+            }
+            if (j != null) {
+                try { j.run(c); } catch (IOException io) { throw io; }
+                catch (InterruptedException ie) { throw ie; } catch (Exception ex) { log(this, "gagal: " + ex); }
+                due = SystemClock.elapsedRealtime();
+            } else if (e == Effects.MUSIC) {
+                List<Amb.Step> s = new ArrayList<>();
+                synchronized (lock) {
+                    for (Map.Entry<Integer, Integer> m : musicQ.entrySet()) s.add(Amb.set(m.getKey(), m.getValue(), 0));
+                    musicQ.clear();
+                    if (s.isEmpty() && jobs.isEmpty() && effect == e) lock.wait(40);
+                }
+                for (Amb.Step st : s) c.write(st);
+                due = SystemClock.elapsedRealtime();
+            } else {
+                play(c, e.next(ctx), g);
+            }
+        }
+    }
+
+    /** Plays a chunk on the running clock 'due'. A job or a new plan cuts it; the colour then stays where it got to. */
+    private void play(Car c, Effects.Chunk k, int g) throws Exception {
+        for (Amb.Step s : k.steps) {
+            if (!waitDue(c, g)) { if (sentColor > 0) ctx.cur = sentColor; return; }
+            c.write(s);
+            due += s.after;
+        }
+        due += k.waitMs;
+        waitDue(c, g);
+    }
+
+    private boolean waitDue(Car c, int g) throws InterruptedException {
+        synchronized (lock) {
+            while (true) {
+                long now = SystemClock.elapsedRealtime(), left = due - now;
+                if (gen != g || !jobs.isEmpty() || quit || c.dead) { due = now; return false; }
+                if (left < -150) due = now;          // fell behind: go on from here, no burst to catch up
+                if (left <= 0) return true;
+                lock.wait(left);
+            }
+        }
+    }
+
+    // ---- keeper ----------------------------------------------------------------------------------------------
+
+    private void keep() {
+        long slept = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis();
+        while (!quit) {
+            Car c = car;
+            int pause = 500;
+            if (c != null) {
+                try {
+                    Effects.Effect e = effect;
+                    Map<Integer, Integer> m = c.read(Amb.KEY, Amb.ST_ON, Amb.ST_BRI, Amb.ST_COLOR, Amb.ST_MUSIC, Amb.ST_DRIVE);
+                    if (e != null && e.sensors.length > 0) ctx.sensors = c.read(e.sensors);
+                    long s = SystemClock.elapsedRealtime() - SystemClock.uptimeMillis();
+                    boolean woke = s - slept > 5000;      // the head unit was suspended, not rebooted
+                    if (!m.isEmpty()) slept = s;
+                    if (m.containsKey(Amb.ST_COLOR) || m.containsKey(Amb.ST_ON)) {   // else the VHAL is not up yet: wait
+                        look(c, m, woke);
+                        c.seen = true;
+                    }
+                    pause = e != null && e.sensors.length > 0 ? 250 : key == 0 ? 2000 : 800;
+                } catch (Exception ex) {
+                    if (!quit) log(this, "baca gagal: " + ex.getMessage());
+                    c.close();                            // the painter notices and reconnects
+                }
+            }
+            try { Thread.sleep(pause); } catch (InterruptedException ie) { return; }
+        }
+    }
+
+    private void look(Car c, Map<Integer, Integer> m, boolean woke) {
         stOn = m.getOrDefault(Amb.ST_ON, -1);
         stBri = m.getOrDefault(Amb.ST_BRI, -1);
         stColor = m.getOrDefault(Amb.ST_COLOR, -1);
         stMusic = m.getOrDefault(Amb.ST_MUSIC, -1);
         stDrive = m.getOrDefault(Amb.ST_DRIVE, -1);
-        if (adopt && stColor >= 1 && stColor <= 64) ctx.cur = stColor;
+        key = m.getOrDefault(Amb.KEY, -1);
+        boolean colorOk = stColor >= 1 && stColor <= 64, briOk = stBri >= 0 && stBri <= 4;
+        long now = SystemClock.elapsedRealtime();
+        if (!c.seen && colorOk) ctx.cur = stColor;        // fresh link: fade from what is really showing
+
+        boolean on = key != 0;                            // unknown counts as on
+        if (on && (!awake || woke)) { awake = true; carStart(now, colorOk, briOk); return; }
+        awake = on;
+        if (!on) { guard.reset(); return; }
+
+        if (stOn == 1 && !want && now > forceUntil) want = true;          // switched on from stock Settings or voice
+        if (want && guard.check(Guard.ON, stOn >= 0, stOn == 1, now)) {
+            if (autoOn && now < forceUntil) { fixed("lampu mati, dinyalakan"); post(car -> car.write(Amb.set(Amb.SET_ON, 1, 0))); }
+            else { want = false; log(this, "lampu dimatikan dari luar app, dibiarkan sampai mobil hidup lagi"); }
+        }
+        if (!want) return;
+
+        boolean colorStill = colorOk && sentColor > 0 && now - colorAt > Guard.SETTLE,
+                briStill = briOk && sentBri > 0 && now - briAt > Guard.SETTLE;
+        if (!lockOn) {                                    // unlocked and no effect: follow the stock Settings
+            if (effect == null && now > forceUntil) {
+                if (colorOk && now - colorAt > Guard.SETTLE && stColor != ctx.base && ctx.cur == ctx.base) {
+                    sentColor = stColor;
+                    ctx.cur = stColor;
+                    setBase(stColor);
+                }
+                if (briStill && stBri + 1 != ctx.bri) { sentBri = ctx.bri = stBri + 1; prefs(this).edit().putInt("bri", ctx.bri).apply(); }
+            }
+            return;
+        }
+        if (guard.check(Guard.LINK, true, stMusic != 1 && stDrive != 1, now)) { fixed("link mobil aktif"); unlinkModes(); }
+        if (guard.check(Guard.BRI, briStill, stBri + 1 == sentBri, now)) {
+            fixed("terang " + (stBri + 1) + ", balik ke " + sentBri);
+            post(car -> car.write(Amb.set(Amb.SET_BRI, sentBri, 0)));
+        }
+        if (guard.check(Guard.COLOR, colorStill, stColor == sentColor, now)) {
+            fixed("warna " + stColor + ", balik ke " + sentColor);
+            final int shown = stColor, ours = sentColor;
+            // first glide back from the car's colour; if that did not hold, plain writes
+            if (effect == Effects.MUSIC || guard.tries(Guard.COLOR) > 1)
+                post(car -> car.write(Amb.set(Amb.SET_COLOR, ours, 0)));
+            else post(car -> { ctx.cur = shown; sentColor = shown; });
+        }
     }
 
-    /** Shell over the ADB link; su when adbd runs as shell. */
-    final class Car {
-        final AdbClient c;
-        final boolean root;
+    private void fixed(String what) {
+        fixes++;
+        log(this, "override: " + what);
+    }
 
-        Car(AdbClient c) throws IOException {
-            this.c = c;
-            root = "0".equals(c.shell("id -u").trim());
+    /** Key turned on, head unit woke up, or this app came back: put the light the way the user left it. */
+    private void carStart(long now, boolean colorOk, boolean briOk) {
+        guard.reset();
+        forceUntil = now + 60_000;                        // the car may still set its own defaults for a while
+        boolean right = stOn == 1 && colorOk && stColor == ctx.base && briOk && stBri + 1 == ctx.bri;
+        want = autoOn || stOn == 1;
+        log(this, "mobil hidup (kunci " + key + "), lampu " + (stOn == 1 ? "nyala" : "mati") + " warna " + stColor
+                + " terang " + (stBri + 1));
+        if (effect == Effects.MUSIC) startMusic();        // the audio tap does not survive a suspend
+        if (autoOn) post(car -> {
+            Effects.Effect e = effect;
+            if (e != null) e.start(ctx);
+            if (right) { sentColor = ctx.cur = ctx.base; sentBri = ctx.bri; return; }
+            due = SystemClock.elapsedRealtime();
+            play(car, Effects.intro(ctx), gen);
+            if (sentBri != ctx.bri) car.write(Amb.set(Amb.SET_BRI, ctx.bri, 0));
+        });
+    }
+
+    /** Two links to adbd: a pipe that only writes, and a second one for reads, so reading never stalls a fade. */
+    final class Car {
+        final AdbClient pen, eye;
+        final boolean root;
+        boolean piped;
+        volatile boolean dead, seen;
+
+        Car() throws Exception {
+            KeyPair kp = loadOrCreateKey(getFilesDir());
+            eye = link(kp);
+            AdbClient p = null;
+            boolean r;
+            try {
+                r = "0".equals(eye.shell("id -u").trim());
+                p = link(kp);
+                try {
+                    p.openPipe(r ? "sh" : "su 0 sh");
+                    p.pipeRun("H=" + Amb.HAL + ";");
+                    piped = true;
+                } catch (IOException e) {
+                    log(AmbientService.this, "pipa gagal: " + e.getMessage());
+                    p.close();
+                    p = null;
+                }
+            } catch (Exception e) {
+                eye.close();
+                if (p != null) p.close();
+                throw e;
+            }
+            root = r;
+            pen = p;
+        }
+
+        private AdbClient link(KeyPair kp) throws Exception {
+            AdbClient c = new AdbClient("127.0.0.1", 5555, 8000);
+            try { c.connect(kp, "ambient@headunit", null); } catch (Exception e) { c.close(); throw e; }
+            c.timeout(15_000);
+            return c;
         }
 
         String sh(String cmd) throws IOException {
-            return c.shell(root ? cmd : "su 0 sh -c '" + cmd.replace("'", "'\\''") + "'");
+            synchronized (eye) { return eye.shell(root ? cmd : "su 0 sh -c '" + cmd.replace("'", "'\\''") + "'"); }
         }
 
-        void run(List<Amb.Step> steps) throws IOException {
-            if (steps.isEmpty()) return;
-            String out = sh(Amb.script(steps)).trim();
-            if (!out.isEmpty()) log(AmbientService.this, "shell: " + out);
+        /** One write, now. 'after' is the caller's business. */
+        void write(Amb.Step s) throws IOException {
+            if (piped) pen.pipeRun(Amb.line(s)); else sh("H=" + Amb.HAL + "; " + Amb.line(s));
+            long t = SystemClock.elapsedRealtime();
+            if (s.prop == Amb.SET_COLOR) { sentColor = s.vals[0]; colorAt = t; ctx.cur = s.vals[0]; }
+            else if (s.prop == Amb.SET_BRI) { sentBri = s.vals[0]; briAt = t; }
         }
 
         Map<Integer, Integer> read(int... props) throws IOException { return Amb.parse(sh(Amb.getScript(props))); }
 
-        /** Like the stock voice assistant: switch the lamp on first if it is off. */
-        void ensureOn(Effects.Ctx x) throws IOException {
-            if (stOn == 1) return;
-            int on = read(Amb.ST_ON).getOrDefault(Amb.ST_ON, -1);
-            if (on != 1) { run(one(Amb.set(Amb.SET_ON, 1, 0))); stOn = 1; }
+        void close() {
+            dead = true;
+            eye.close();
+            if (pen != null) pen.close();
+            synchronized (lock) { lock.notifyAll(); }
         }
     }
 

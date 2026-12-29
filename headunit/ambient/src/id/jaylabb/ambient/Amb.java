@@ -29,6 +29,7 @@ final class Amb {
     static final int ST_COLOR = 557847321;    // 1..64
     static final int ST_MUSIC = 557847364;
     static final int ST_DRIVE = 557847373;
+    static final int KEY = 0x21401392;        // BCM_4_KEYSTS_392: 0 off, 1 ACC, 2 on, 3 crank
     static final int SPEED = 0x214011cf;      // DISPLAYVEHICLESPEED_430
     static final int SOC = 0x214012cc;        // BMSH_SOCDISP_43B, percent * 100
     static final int[] DOORS = {0x2140139a, 0x2140139b, 0x2140139e, 0x2140139d}; // driver, passenger, rear L, rear R
@@ -96,6 +97,62 @@ final class Amb {
         return out;
     }
 
+    /** CIE Lab of a palette index's preview colour. */
+    private static double[] lab(int idx) {
+        int c = rgb(idx);
+        double[] l = new double[3];
+        for (int i = 0; i < 3; i++) {
+            double v = ((c >> (16 - 8 * i)) & 255) / 255.0;
+            l[i] = v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+        }
+        double x = f((0.4124 * l[0] + 0.3576 * l[1] + 0.1805 * l[2]) / 0.9505),
+                y = f(0.2126 * l[0] + 0.7152 * l[1] + 0.0722 * l[2]),
+                z = f((0.0193 * l[0] + 0.1192 * l[1] + 0.9505 * l[2]) / 1.089);
+        return new double[]{116 * y - 16, 500 * (x - y), 200 * (y - z)};
+    }
+
+    private static double f(double t) { return t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116.0; }
+
+    private static double dist(int a, int b) {
+        double[] p = lab(a), q = lab(b);
+        return Math.sqrt((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1]) + (p[2] - q[2]) * (p[2] - q[2]));
+    }
+
+    private static final double MEAN;
+    static {
+        double s = 0;
+        for (int i = 0; i < RING.length; i++) s += dist(RING[i], ringAt(i + 1));
+        MEAN = s / RING.length;
+    }
+
+    /**
+     * How long the step a -> b deserves, 1 = average. The ring is uneven (some neighbours look the same, blue to sky
+     * blue is a leap), so equal delays look like stop and go. Softened, because the RGB is only the stock preview.
+     */
+    static double weight(int a, int b) { return Math.max(0.5, Math.min(2.2, 0.45 + 0.55 * dist(a, b) / MEAN)); }
+
+    static final int MIN_STEP = 40;   // one lshal write takes about 30 ms in the car
+
+    static int pace(int a, int b, int stepMs) { return (int) Math.max(MIN_STEP, Math.round(stepMs * weight(a, b))); }
+
+    /** Colour writes from a to b, even to the eye, leaving and arriving gently. stepMs = average time per step. */
+    static List<Step> fade(int a, int b, int stepMs) {
+        List<Integer> p = path(a, b);
+        List<Step> out = new ArrayList<>();
+        double sum = 0, acc = 0;
+        double[] w = new double[p.size()];
+        for (int i = 0; i < w.length; i++) { w[i] = weight(i == 0 ? a : p.get(i - 1), p.get(i)); sum += w[i]; }
+        for (int i = 0; i < w.length; i++) {
+            double t0 = ease(acc / sum);
+            acc += w[i];
+            out.add(set(SET_COLOR, p.get(i), (int) Math.max(MIN_STEP, Math.round(stepMs * w.length * (ease(acc / sum) - t0)))));
+        }
+        return out;
+    }
+
+    /** Time at which a share x of the way is done: half linear, half cosine ease in and out. */
+    private static double ease(double x) { return 0.5 * x + 0.5 * Math.acos(1 - 2 * Math.max(0, Math.min(1, x))) / Math.PI; }
+
     /** One VHAL write (several values = a MERGE list), then sleep 'after' ms on the head unit. */
     static final class Step {
         final int prop; final int[] vals; final int after;
@@ -106,13 +163,18 @@ final class Amb {
 
     static Step merge(int... props) { return new Step(MERGE, 0, props); }
 
+    /** One write as a shell line; $H is set when the shell opens. */
+    static String line(Step s) {
+        StringBuilder sb = new StringBuilder("lshal debug $H --set ").append(s.prop);
+        for (int v : s.vals) sb.append(" i ").append(v);
+        return sb.append(" >/dev/null 2>&1;").toString();
+    }
+
     /** A whole sequence as ONE shell script, so the timing runs on the head unit, not over ADB. */
     static String script(List<Step> steps) {
         StringBuilder sb = new StringBuilder("H=" + HAL + "; ");
         for (Step s : steps) {
-            sb.append("lshal debug $H --set ").append(s.prop);
-            for (int v : s.vals) sb.append(" i ").append(v);
-            sb.append(" >/dev/null 2>&1; ");
+            sb.append(line(s)).append(' ');
             if (s.after > 0) sb.append("sleep ").append(secs(s.after)).append("; ");
         }
         return sb.toString();
