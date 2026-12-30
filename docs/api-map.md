@@ -554,6 +554,8 @@ field: after a `44` that was sent again without an answer it stands beside `stat
   (`7801`) can go unanswered without it.
 - When the server cannot tell, it says `unanswered`. A connection lost during the TLS handshake, before
   the command was sent, looks the same as a lost answer and is marked too.
+- A redirect shows that the POST arrived. An error at the address it points to is marked, also one that
+  is left unmarked on a first connection (refused, unknown host, certificate not trusted).
 - The server never sends a command again because an answer is missing.
 - `50043` is CarLinko's own answer, so it is not marked. Whether CarLinko can send it after it has passed
   the command on to the car is not known.

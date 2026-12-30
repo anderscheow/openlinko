@@ -673,8 +673,8 @@ def _frame_rejected(op, d):
     return tail.startswith("74") and len(tail) == 4
 
 def _never_left(e):
-    """True when exception `e` out of requests.post() proves that the request was not sent: no
-    connection, a certificate that does not verify, or a header or time limit Python refuses first.
+    """True when exception `e` out of requests.post() proves that the request it is about was not sent:
+    no connection, a certificate that does not verify, or a header or time limit Python refuses first.
     Anything else may have come after the send, a connection lost during the TLS handshake included:
     requests reports that one exactly like a lost answer."""
     import ssl, requests
@@ -710,10 +710,12 @@ def _send_control_once(vid, dsn, data, timeout):
         # Built once without sending: a bad URL, header or time limit fails here, before the `try`.
         requests.Session().prepare_request(requests.Request("POST", url, data=payload, headers=h))
         urllib3.Timeout(connect=limit, read=limit)
+        got = []       # any response, a redirect included: the command is out, whatever fails after it
         try:
-            return requests.post(url, data=payload, headers=h, timeout=limit).json()
+            return requests.post(url, data=payload, headers=h, timeout=limit,
+                                 hooks={"response": lambda r, **k: got.append(1)}).json()
         except Exception as e:
-            if not _never_left(e):
+            if got or not _never_left(e):
                 e.unanswered = True
             raise
     d = _post(_read_token())

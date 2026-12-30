@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import auth     # noqa: E402
 import requests  # noqa: E402
 import server   # noqa: E402
+import urllib3  # noqa: E402
 
 OP = "741001"                                  # A/C on
 SOON = -7                                      # `timeOut` + 8 s is the wait for an answer: 1 s here
@@ -46,8 +47,21 @@ def ack(status, op=OP):
     return {"code": "0000", "msg": "OK", "data": "x__" + op + status}
 
 
+def closed_port():
+    """A port of this machine on which nothing listens."""
+    with socket.create_server(("127.0.0.1", 0)) as s:
+        return s.getsockname()[1]
+
+
 class Raw(str):
     """A body sent as it is, with HTTP 502."""
+
+
+class Redirect:
+    """An answer that sends the client on to `location`."""
+
+    def __init__(self, status, location):
+        self.status, self.location = status, location
 
 
 class FakeCarLinko:
@@ -90,6 +104,9 @@ class FakeCarLinko:
                 self.done.wait(10)
             elif step is HALF:
                 conn.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{"code": "00')
+            elif isinstance(step, Redirect):
+                conn.sendall(("HTTP/1.1 %d Moved\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                              % (step.status, step.location)).encode())
             elif step is not DROP:
                 status, body = ("502 Bad Gateway", step) if isinstance(step, Raw) else ("200 OK", json.dumps(step))
                 conn.sendall(("HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
@@ -138,10 +155,18 @@ class Base(unittest.TestCase):
         self.patch(server, "_control_data",
                    side_effect=lambda op, extra=b"", owner=None: "7801-time" if op == "7801" else op)
 
+    def through_a_proxy(self, port):
+        self.base = "http://car.invalid"
+        self.patch(requests.sessions, "get_environ_proxies",
+                   return_value={"http": "http://127.0.0.1:%d" % port})
+
     def control(self, *steps, op=OP, **body):
+        return self.post("/api/control", {"data": op, **body}, *steps)
+
+    def post(self, path, body, *steps):
         self.fake.steps, self.fake.sent = list(steps), []
-        req = urllib.request.Request("http://127.0.0.1:%d/api/control" % self.httpd.server_port,
-                                     data=json.dumps({"data": op, **body}).encode())
+        req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.httpd.server_port, path),
+                                     data=json.dumps(body).encode())
         with urllib.request.urlopen(req, timeout=30) as r:
             self.assertEqual(r.status, 200)
             return json.load(r)
@@ -161,8 +186,11 @@ class NothingLeft(Base):
     """Certain that CarLinko never got the command: a plain failure, as before."""
 
     def test_connection_refused(self):
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            self.base = "http://127.0.0.1:%d" % s.getsockname()[1]
+        self.base = "http://127.0.0.1:%d" % closed_port()
+        self.assertAnswered(self.control(), [])
+
+    def test_a_proxy_that_refuses(self):
+        self.through_a_proxy(closed_port())
         self.assertAnswered(self.control(), [])
 
     def test_no_connection(self):
@@ -217,7 +245,7 @@ class NoAnswer(Base):
 
     def test_an_answer_that_is_not_carlinkos(self):
         for body in (Raw("<html>Bad Gateway</html>"), Raw(""), [], None, "x",
-                     {"status": 500, "error": "Internal Server Error"}, {"code": None}):
+                     {"status": 500, "error": "Internal Server Error"}, {"code": None}, {"code": ""}):
             with self.subTest(body=body):
                 self.assertUnanswered(self.control(body), [OP])
 
@@ -226,10 +254,34 @@ class NoAnswer(Base):
         self.fake.hang_up = True                              # mid-handshake: looks like a lost answer
         self.assertUnanswered(self.control(), [])
 
+    def test_a_connection_lost_behind_a_proxy(self):
+        lost = urllib3.exceptions.ProxyError("Unable to connect to proxy", ConnectionResetError(errno.ECONNRESET, "reset"))
+        error = requests.exceptions.ProxyError(urllib3.exceptions.MaxRetryError(None, "/", lost))
+        self.assertIs(server._never_left(error), False)
+        self.through_a_proxy(self.fake.port)
+        self.assertUnanswered(self.control(DROP), [OP])
+
+    def test_a_redirect_to_an_address_that_cannot_be_reached(self):
+        """The first address has the command, whatever the error of the second one proves."""
+        connect = urllib3.util.connection.create_connection
+        no_way = {"unknown.invalid": socket.gaierror(8, "not known"), "slow.invalid": socket.timeout("timed out")}
+
+        def dial(address, *args, **kwargs):
+            if address[0] in no_way:
+                raise no_way[address[0]]
+            return connect(address, *args, **kwargs)
+        self.patch(urllib3.util.connection, "create_connection", dial)
+        self.patch(ssl.SSLContext, "wrap_socket",
+                   side_effect=ssl.SSLCertVerificationError(1, "certificate verify failed"))
+        for status in (301, 302, 303, 307, 308):
+            for second in ("http://127.0.0.1:%d/" % closed_port(), "http://unknown.invalid/",
+                           "http://slow.invalid/", "https://127.0.0.1:%d/" % self.fake.port):
+                with self.subTest(status=status, second=second):
+                    self.assertUnanswered(self.control(Redirect(status, second)), [OP])
+
     def test_only_the_mark_is_new(self):
         with patch("requests.post", side_effect=requests.ReadTimeout("read timed out")):
             self.assertEqual(self.control(), {"ok": False, "error": "read timed out", "unanswered": True})
-
 
     def test_the_mark_is_not_logged_as_a_field_of_carlinkos(self):
         with self.assertLogs(server.LOG, "INFO") as logs:
@@ -254,6 +306,21 @@ class Answered(Base):
             with self.subTest(reply):
                 self.assertAnswered(self.control(reply), [OP])
 
+    def test_an_answer_after_a_redirect(self):
+        self.assertAnswered(self.control(Redirect(307, self.base), ack("00")), [OP, OP], ok=True)
+
+    def test_the_climate_routes_do_not_have_the_field(self):
+        self.patch(server, "control_caps", return_value={
+            "ac": {"temp": True, "min": 16, "max": 30, "step": 0.5},
+            "seats": {"heat": {"left": 3, "right": 3, "rear": 0}}})
+        for path, body in (("/api/actemp", {"celsius": 22}),
+                           ("/api/seat", {"kind": "heat", "seat": "left", "level": 1})):
+            for lost in (DROP, {}):
+                with self.subTest(path, lost=lost):
+                    res = self.post(path, body, lost)
+                    self.assertEqual(len(self.fake.sent), 1, res)
+                    self.assertAnswered(res, self.fake.sent)
+
 
 class SecondTries(Base):
     """send_control() may post more than once; the mark is about the post that decides the answer."""
@@ -272,6 +339,13 @@ class SecondTries(Base):
         res = self.control(STALE)
         self.assertAnswered(res, [OP])                        # 9997: CarLinko did not take the command
         self.assertEqual(res["msg"], "relogin failed: login timed out")
+
+    def test_stale_token_then_no_connection(self):
+        first = socket.create_connection(("127.0.0.1", self.fake.port))
+        with patch("urllib3.util.connection.create_connection", side_effect=[first, ConnectionRefusedError()]):
+            res = self.control(STALE)
+        self.assertAnswered(res, [OP])                        # 9997, and the second POST never left
+        self.assertIn("relogin failed: ", res["msg"])
 
     def test_the_plain_frame_after_a_rejected_one(self):
         self.patch(server, "_control_data", side_effect=lambda op, extra=b"", owner=None: "enc-" + op)
