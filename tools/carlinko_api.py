@@ -86,7 +86,7 @@ def api_body(path, body, method="POST", timeout=20, typed=True):
 
     d = _do(_token())
     if isinstance(d, dict) and str(d.get("code")) in _RELOGIN_CODES:
-        d = _do(auth.login())
+        d = auth.second_try(d, lambda: _do(auth.login()))
     return auth.own_answer(d)
 
 
@@ -117,7 +117,7 @@ def _put_setting(path, body, confirm):
         return _preview("PUT", path, body)
     d = api_put(path, body, typed=True)
     res = _ok(d)
-    if d.get("unanswered"):            # here and not in _ok(), which also answers for reads
+    if d.get("unanswered") and not res["ok"]:      # here and not in _ok(), which also answers for reads
         res["unanswered"] = True
     return res
 

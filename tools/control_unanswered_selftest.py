@@ -75,7 +75,18 @@ def closed_port():
 
 
 class Raw(str):
-    """A body sent as it is, with HTTP 502."""
+    """A body sent as it is, with HTTP 502 or another `status`."""
+    status = 502
+
+
+def error(status, reply):
+    """`reply` as JSON, like any answer of CarLinko's, but with an HTTP error status."""
+    raw = Raw(json.dumps(reply))
+    raw.status = status
+    return raw
+
+
+GATEWAY = error(504, {"code": "504", "msg": "Gateway Timeout"})
 
 
 class Redirect:
@@ -132,8 +143,8 @@ class FakeCarLinko:
                 conn.sendall(("HTTP/1.1 %d Moved\r\nLocation: %s\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                               % (step.status, step.location)).encode())
             elif step is not DROP:
-                status, body = ("502 Bad Gateway", step) if isinstance(step, Raw) else ("200 OK", json.dumps(step))
-                conn.sendall(("HTTP/1.1 %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
+                status, body = (step.status, step) if isinstance(step, Raw) else (200, json.dumps(step))
+                conn.sendall(("HTTP/1.1 %d Status\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s"
                               % (status, len(body), body)).encode())
 
 
@@ -178,6 +189,11 @@ class Base(unittest.TestCase):
         self.patch(server, "_vehicle_raw", return_value={"endTime": end})
         self.patch(server, "_control_data",
                    side_effect=lambda op, extra=b"", owner=None: "7801-time" if op == "7801" else op)
+
+    def no_connection_after(self, n):
+        """The first `n` connections to the fake are made, the next one is refused."""
+        made = [socket.create_connection(("127.0.0.1", self.fake.port)) for _ in range(n)]
+        self.patch(urllib3.util.connection, "create_connection", side_effect=made + [ConnectionRefusedError()])
 
     def through_a_proxy(self, port):
         self.base = "http://car.invalid"
@@ -274,6 +290,19 @@ class NoAnswer(Base):
             with self.subTest(body=body):
                 self.assertUnanswered(self.control(body), [OP])
 
+    def test_a_server_error_is_not_carlinkos_answer(self):
+        """Whatever its body says. The rest of the answer is what the same body gives with HTTP 200."""
+        for status, body in ((500, {"code": 500}), (502, OFFLINE), (503, ack("96")), (504, {"code": "504"}),
+                             (599, {"code": "0000", "data": "x__7404"})):
+            with self.subTest(status=status, body=body):
+                res = self.control(error(status, body))
+                self.assertUnanswered(res, [OP])
+                del res["unanswered"]
+                self.assertEqual(res, self.control(body))
+
+    def test_a_server_error_after_a_redirect(self):
+        self.assertUnanswered(self.control(Redirect(307, self.base), GATEWAY), [OP, OP])
+
     def test_a_connection_lost_before_it_is_known_whether_anything_left(self):
         self.base = "https://127.0.0.1:%d" % self.fake.port
         self.fake.hang_up = True                              # mid-handshake: looks like a lost answer
@@ -331,6 +360,7 @@ class Answered(Base):
                       {"code": "500", "msg": "system error"}):
             with self.subTest(reply):
                 self.assertAnswered(self.control(reply), [OP])
+                self.assertAnswered(self.control(error(499, reply)), [OP])     # only a 5xx is a server error
 
     def test_an_answer_after_a_redirect(self):
         self.assertAnswered(self.control(Redirect(307, self.base), ack("00")), [OP, OP], ok=True)
@@ -340,7 +370,7 @@ class SecondTries(Base):
     """send_control() may post more than once; the mark is about the post that decides the answer."""
 
     def test_stale_token_then_no_answer(self):
-        for lost in (DROP, Raw("<html>"), [], {}):
+        for lost in (DROP, Raw("<html>"), [], {}, GATEWAY):
             with self.subTest(lost=lost):
                 self.assertUnanswered(self.control(STALE, lost), [OP, OP])
 
@@ -361,6 +391,40 @@ class SecondTries(Base):
         self.assertAnswered(res, [OP])                        # 9997, and the second POST never left
         self.assertIn("relogin failed: ", res["msg"])
 
+    def test_a_server_error_that_asks_for_a_second_try(self):
+        """It gets the one it always got. Only a success takes the mark of the first POST away."""
+        stale, refused = error(500, STALE), error(500, ack("44"))
+        self.assertAnswered(self.control(stale, ack("00")), [OP, OP], ok=True)
+        self.assertUnanswered(self.control(stale, OFFLINE), [OP, OP])
+        self.login.side_effect = requests.ReadTimeout("login timed out")
+        res = self.control(stale)
+        self.assertUnanswered(res, [OP])
+        self.assertEqual(res["msg"], "relogin failed: login timed out")
+        self.old_token()
+        self.assertUnanswered(self.control(refused), [OP])
+        self.login.side_effect = None
+        self.assertUnanswered(self.control(refused, ack("44")), [OP, OP])
+
+    def test_a_server_error_that_asks_for_the_authorisation_time(self):
+        refused = error(500, ack("44"))
+        self.car_wants_the_time()
+        self.assertAnswered(self.control(refused, AUTH_OK, ack("00")), [OP, "7801-time", OP], ok=True)
+        self.assertUnanswered(self.control(refused, AUTH_OK, ack("44")), [OP, "7801-time", OP])
+        # the mark is about the command, not about the frame with the time
+        self.assertAnswered(self.control(ack("44"), error(500, AUTH_OK), ack("44")), [OP, "7801-time", OP])
+        self.no_connection_after(2)
+        self.assertUnanswered(self.control(refused, AUTH_OK), [OP, "7801-time"])
+
+    def test_a_server_error_that_asks_for_the_plain_frame(self):
+        self.patch(server, "_control_data", side_effect=lambda op, extra=b"", owner=None: "enc-" + op)
+        rejected = error(500, {"code": "0000", "data": "x__7404"})
+        self.assertAnswered(self.control(rejected, ack("00")), ["enc-" + OP, OP], ok=True)
+        self.write_creds(vehicle_id="1", device_sn="SN")                 # forget that plain worked
+        self.assertUnanswered(self.control(rejected, ack("96")), ["enc-" + OP, OP])
+        self.write_creds(vehicle_id="1", device_sn="SN")
+        self.no_connection_after(1)
+        self.assertUnanswered(self.control(rejected), ["enc-" + OP])
+
     def test_the_plain_frame_after_a_rejected_one(self):
         self.patch(server, "_control_data", side_effect=lambda op, extra=b"", owner=None: "enc-" + op)
         rejected = {"code": "0000", "data": "x__7404"}
@@ -375,7 +439,7 @@ class SecondTries(Base):
 
     def test_no_answer_to_the_authorisation_time_leaves_the_refusal(self):
         self.car_wants_the_time()
-        for lost in (DROP, []):
+        for lost in (DROP, [], GATEWAY):
             with self.subTest(lost=lost):
                 res = self.control(ack("44"), lost)
                 self.assertAnswered(res, [OP, "7801-time"])
@@ -383,7 +447,7 @@ class SecondTries(Base):
 
     def test_the_command_again_after_a_fresh_login(self):
         self.old_token()
-        for lost in (DROP, [], {}):
+        for lost in (DROP, [], {}, GATEWAY):
             with self.subTest(lost=lost):
                 self.assertUnanswered(self.control(ack("44"), lost), [OP, OP])
         self.assertAnswered(self.control(ack("44"), ack("44")), [OP, OP])
@@ -406,7 +470,7 @@ class Confirm(Base):
         self.assertIs(res["confirmed"], False)
 
     def test_the_mark_is_not_about_the_wake_up(self):
-        for lost in (DROP, []):
+        for lost in (DROP, [], GATEWAY):
             with self.subTest(lost=lost), \
                  patch.object(server, "_latest_body_state", side_effect=[OFF, ON, OFF]):
                 self.assertAnswered(self.control(lost, ack("00"), confirm=True), ["77", OP], ok=True)
@@ -457,7 +521,8 @@ class OtherRoutes(Base):
         self.on_every_route(lambda send, out: self.assertUnanswered(send(SILENT), [out]))
 
     def test_no_answer_of_carlinkos(self):
-        for lost in (DROP, HALF, Raw("<html>Bad Gateway</html>"), [], None, {"status": 500}, {"code": ""}):
+        for lost in (DROP, HALF, Raw("<html>Bad Gateway</html>"), [], None, {"status": 500}, {"code": ""},
+                     GATEWAY, error(500, {"code": 500}), error(503, OFFLINE), error(500, [])):
             self.on_every_route(lambda send, out: self.assertUnanswered(send(lost), [out]), lost=lost)
 
     def test_a_redirect_to_an_address_that_cannot_be_reached(self):
@@ -467,9 +532,11 @@ class OtherRoutes(Base):
 
     def test_only_the_mark_is_new(self):
         lost = requests.ReadTimeout("read timed out " * 20)       # and the text is cut where it always was
-        with patch("requests.post", side_effect=lost), patch("requests.put", side_effect=lost):
+        with patch("requests.post", side_effect=lost) as post, patch("requests.put", side_effect=lost) as put:
             self.on_every_route(lambda send, out: self.assertEqual(
                 send(), {"ok": False, "error": str(lost)[:160 if out == "77" else 180], "unanswered": True}))
+        self.assertEqual([c.kwargs["timeout"] for c in post.call_args_list + put.call_args_list],
+                         [23, 28, 28] + 5 * [20])                 # seconds, as docs/api-map.md says
 
     def test_an_answer(self):
         for reply in ({"code": "500", "msg": "system error"}, OFFLINE):
@@ -480,10 +547,13 @@ class OtherRoutes(Base):
     def test_a_stale_token(self):
         done = {"code": "0000", "msg": "OK", "data": None}
         self.on_every_route(lambda send, out: self.assertAnswered(send(STALE, done), [out, out], ok=True))
-        for lost in (DROP, [], {}):
+        for lost in (DROP, [], {}, GATEWAY):
             self.on_every_route(lambda send, out: self.assertUnanswered(send(STALE, lost), [out, out]), lost=lost)
+        stale = error(500, STALE)
+        self.on_every_route(lambda send, out: self.assertUnanswered(send(stale, OFFLINE), [out, out]))
         self.login.side_effect = requests.ReadTimeout("login timed out")      # the write was not taken
         self.on_every_route(lambda send, out: self.assertAnswered(send(STALE), [out]))
+        self.on_every_route(lambda send, out: self.assertUnanswered(send(stale), [out]))
 
     def test_a_preview_and_a_value_that_is_not_allowed_send_nothing(self):
         for path, (body, out) in ROUTES.items():
@@ -509,7 +579,7 @@ class OtherRoutes(Base):
     def test_a_read_has_no_mark(self):
         for path, out in (("/api/carloc", "POST /maps/deviceLocate"),
                           ("/api/settings", "GET /user/device/manage/terminalNoticeConfig/1")):
-            for lost in (DROP, {}):
+            for lost in (DROP, {}, GATEWAY):
                 with self.subTest(path, lost=lost):
                     self.assertAnswered(self.post(path, None, lost), [out])
 
@@ -531,6 +601,10 @@ class OtherRoutes(Base):
         self.old_token()                       # both replies are `ok: true` by the rules of the two routes
         self.assertAnswered(self.post("/api/forcerefresh", {}, ack("44"), DROP), [OP, OP], ok=True)
         self.assertAnswered(self.control(ack("44FF"), DROP), [OP, OP], ok=True)
+        self.assertAnswered(self.control(error(500, ack("00"))), [OP], ok=True)
+        self.write_creds(vehicle_id="1", device_sn="SN")
+        done = error(500, {"code": "0000", "msg": "OK", "data": None})
+        self.on_every_route(lambda send, out: self.assertAnswered(send(done), [out], ok=True))
 
     def test_the_run_time_is_read_again_when_it_may_have_changed(self):
         body, out = ROUTES["/api/airduration"]
@@ -542,6 +616,40 @@ class OtherRoutes(Base):
                 caps = self.post("/api/controls", None, vehicle(15))["caps"]
                 self.assertEqual(self.fake.sent, ["GET /user/vehicle"] if again else [])
                 self.assertEqual(caps["ac"]["airDuration"], 15 if again else 10)
+
+    def test_a_read_that_began_before_the_change_is_not_kept(self):
+        body, _ = ROUTES["/api/airduration"]
+        get = requests.get
+        for reply in (DROP, {"code": "0000"}):
+            def overtaken(*args, **kwargs):
+                old = get(*args, **kwargs)                    # the change ends while this read is under way
+                self.post("/api/airduration", body, reply)
+                return old
+            with self.subTest(reply=reply):
+                server._VEH_CACHE["t"] = 0.0
+                with patch("requests.get", overtaken):
+                    self.post("/api/controls", None, vehicle(10))
+                caps = self.post("/api/controls", None, vehicle(15))["caps"]
+                self.assertEqual((self.fake.sent, caps["ac"]["airDuration"]), (["GET /user/vehicle"], 15))
+
+    def test_how_long_the_run_time_is_kept_after_a_change(self):
+        """(seconds after the change, whether /api/controls reads CarLinko then), one look after another."""
+        body, _ = ROUTES["/api/airduration"]
+        clock, ahead = time.time, [0]
+        self.patch(time, "time", lambda: clock() + ahead[0])
+        for reply, looks in (
+                (DROP, ((1, True), (55, False), (65, True), (3600, False), (3700, True))),
+                (GATEWAY, ((50, True), (100, False), (115, True), (3600, False))),
+                (DROP, ((70, True), (200, False), (3600, False))),            # nobody looked in the first minute
+                ({"code": "0000"}, ((1, True), (65, False), (3500, False), (3700, True)))):
+            with self.subTest(reply=reply, looks=looks):
+                self.post("/api/airduration", body, reply)
+                start = ahead[0]
+                for after, reads in looks:
+                    ahead[0] = start + after
+                    self.post("/api/controls", None, vehicle())
+                    self.assertEqual((after, self.fake.sent), (after, ["GET /user/vehicle"] if reads else []))
+            ahead[0] += 7200
 
 
 if __name__ == "__main__":

@@ -94,24 +94,43 @@ def send(method, url, payload, headers, timeout):
     one that decides through own_answer().
 
     When the request may have reached CarLinko and no answer of CarLinko's came back, the exception has
-    `unanswered` = True. Decided here and not by the callers, because a login and a read before the
-    request fail with the same exceptions and say nothing about it."""
+    `unanswered` = True, and so has the JSON of an HTTP 5xx, whatever its `code` says. Decided here and
+    not by the callers, because a login and a read before the request fail with the same exceptions and
+    say nothing about it."""
     # Built once without sending: a bad URL, header or time limit fails here, before the `try`.
     requests.Session().prepare_request(requests.Request(method, url, data=payload, headers=headers))
     urllib3.Timeout(connect=timeout, read=timeout)
-    got = []           # any response, a redirect included: the request is out, whatever fails after it
+    got = []           # the status of every response, redirects too: the request is out, whatever fails then
     try:
-        return getattr(requests, method.lower())(
+        d = getattr(requests, method.lower())(
             url, data=payload, headers=headers, timeout=timeout,
-            hooks={"response": lambda r, **k: got.append(1)}).json()
+            hooks={"response": lambda r, **k: got.append(r.status_code)}).json()
     except Exception as e:
         if got or not never_left(e):
             e.unanswered = True
         raise
+    if got and got[-1] >= 500 and isinstance(d, dict):
+        d["unanswered"] = True
+    return d
+
+def second_try(first, again):
+    """again(), which sends once more what `first` was the reply to. Its end says nothing about the first
+    send: when `first` is `unanswered`, so is the reply (alone or first in a tuple) or the exception."""
+    lost = first.get("unanswered")
+    try:
+        got = again()
+    except Exception as e:
+        if lost:
+            e.unanswered = True
+        raise
+    d = got[0] if isinstance(got, tuple) else got
+    if lost and isinstance(d, dict):
+        d["unanswered"] = True
+    return got
 
 def own_answer(d):
-    """`d`, the JSON send() returned, marked `unanswered` when it is not CarLinko's: every answer of
-    CarLinko's is an object with a `code`, other JSON is a proxy's or a gateway's."""
+    """`d`, the JSON send() returned, marked `unanswered` when its form shows that it is not CarLinko's:
+    every answer of CarLinko's is an object with a `code`, other JSON is a proxy's or a gateway's."""
     try:
         if d.get("code") in (None, ""):
             d["unanswered"] = True
