@@ -144,7 +144,8 @@ op), then polls `/user/vehicle/state` for up to ~18 s and reports **what actuall
 `POST /api/control {data, timeOut, confirm:true, wake:true}` →
 `{ok, code, state_before, state_after, changed:[fields], expect:{field,to}, confirmed}`.
 The Control tab now sends `confirm:true`, so a button says *"Locked ✓"* / *"A/C on ✓"* instead of
-just *"ok"* — which answers "did it actually lock?" directly.
+just *"ok"* — which answers "did it actually lock?" directly. `unanswered: true` beside `ok: false`
+means CarLinko's answer never came and the car may have done it (`docs/api-map.md` → `/api/control`).
 
 **This doubles as the opcode-label confirmation.** `server._OPCODE_EFFECT` maps each *confirmed*
 opcode above to the body-state field it should move; firing `740100` and seeing `unlocked`

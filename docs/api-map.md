@@ -534,6 +534,38 @@ when it falls back to the plain frame), the login (20 s at most) and the resend,
 `timeOut` + 8 s, so a client's timeout for these routes has to allow for it. A login from the
 dashboard signs the official app out when they share an account (see the README's second account).
 
+**`unanswered`: no answer is not a refusal (since 2026-12-30; this fork only).** `POST /api/control`
+answers `ok: false` with **`unanswered: true`** when the command may have reached CarLinko and CarLinko's
+own answer did not come back, so the car may have done it. A client should say "no reply" and let the
+owner look at the car, not say "failed". The field is left out in every other answer: `ok: false`
+without it means that CarLinko answered or that the command was not sent. It counts before every other
+field: after a `44` that was sent again without an answer it stands beside `status: "44"`.
+
+| How the command ended | Answer |
+|---|---|
+| CarLinko answered: done, refused (`status`, `reason`), car unreachable (`50043`), any other `code` | as before |
+| Bad opcode, missing ids, login failed, or a request that cannot be built | `ok: false` |
+| No connection: refused, timed out while connecting, no route, unknown host, certificate not trusted | `ok: false` |
+| No answer in `timeOut` + 8 s, or the connection broke | `ok: false`, `unanswered: true` |
+| Something else answered: not JSON, or JSON without a `code` | `ok: false`, `unanswered: true` |
+| A second POST (after a login, a rejected frame or a `44`) ended in one of the last two ways | `ok: false`, `unanswered: true` |
+
+- It is about the owner's command only. The wake-up (`77`), a login and the authorisation-time frame
+  (`7801`) can go unanswered without it.
+- When the server cannot tell, it says `unanswered`. A connection lost during the TLS handshake, before
+  the command was sent, looks the same as a lost answer and is marked too.
+- The server never sends a command again because an answer is missing.
+- `50043` is CarLinko's own answer, so it is not marked. Whether CarLinko can send it after it has passed
+  the command on to the car is not known.
+- With `confirm: true`, an error while the car's state is read back no longer turns an accepted command
+  into `ok: false`. The answer stays `ok: true`, with `confirmed` and `changed` judged by the last state
+  that was read, as when the read-back runs out of time.
+- `/api/actemp`, `/api/seat`, `/api/forcerefresh` and the settings routes do not carry the field. Their
+  `ok: false` with an `error` can still hide a request that arrived.
+
+Additive: no `api_version` bump and no capability ID. A build without the field cannot tell the two
+cases apart, and neither can its client. Checked by `tools/control_unanswered_selftest.py`.
+
 ### Per-wheel tyre state (since the 2026-12 upstream sync; upstream `25d79a6`, `7c0a851`)
 On an indirect-TPMS car whose frames are 79 bytes (the J5 after its Nov 2026 OTA), `/api/summary`
 carries the car's own state for each wheel. No capability ID: a client tells by the field.
