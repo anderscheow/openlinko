@@ -74,21 +74,20 @@ def api_body(path, body, method="POST", timeout=20, typed=True):
     CarLinko `/user/device/manage/*` settings are **PUT** (POST returns 1003
     "method not supported"), while remoteControl is POST (confirmed live
     2026-10-22). `typed=True` keeps numeric JSON types in the signature
-    (remoteControl/targetSoc style); `typed=False` stringifies (login style)."""
+    (remoteControl/targetSoc style); `typed=False` stringifies (login style).
+    A request without an answer of CarLinko's is marked `unanswered`: see auth.send()."""
     def _do(tok):
         ts = auth.now_ms()
         sig = _sign_typed(body, ts) if typed else auth.sign({**body, "timestamp": ts})
         h = {"timestamp": ts, "signature": sig, "user-agent": "Dart/3.10 (dart:io)",
              "content-type": "application/json", "language": "en", "token": tok}
-        r = requests.request(method, auth.api_base() + path,
-                             data=json.dumps(body, separators=(",", ":"), ensure_ascii=False),
-                             headers=h, timeout=timeout)
-        return r.json()
+        return auth.send(method, auth.api_base() + path,
+                         json.dumps(body, separators=(",", ":"), ensure_ascii=False), h, timeout)
 
     d = _do(_token())
-    if str(d.get("code")) in _RELOGIN_CODES:
+    if isinstance(d, dict) and str(d.get("code")) in _RELOGIN_CODES:
         d = _do(auth.login())
-    return d
+    return auth.own_answer(d)
 
 
 def api_post(path, body, timeout=20, typed=True):
@@ -116,7 +115,11 @@ def _put_setting(path, body, confirm):
     go out. PUT, not POST -- confirmed live 2026-10-22 (POST -> 1003)."""
     if not confirm:
         return _preview("PUT", path, body)
-    return _ok(api_put(path, body, typed=True))
+    d = api_put(path, body, typed=True)
+    res = _ok(d)
+    if d.get("unanswered"):            # here and not in _ok(), which also answers for reads
+        res["unanswered"] = True
+    return res
 
 
 # ---------------------------------------------------------------- reads (safe)

@@ -54,3 +54,7 @@
   `api_version` bump and no capability ID.
 - With `confirm: true`, an error while reading the car's state back no longer reports an accepted command as
   `ok: false`: the answer stays `ok: true`, with `confirmed` judged by the last state that was read.
+- `POST /api/forcerefresh`, `/api/actemp`, `/api/seat`, `/api/targetsoc`, `/api/airduration`,
+  `/api/alertconfig`, `/api/chargeschedule` and `/api/scheduledtravel` add the same `unanswered: true` by the
+  same rule. After an unanswered `/api/airduration`, `/api/controls` reads the run time again instead of
+  showing the old one for up to an hour. Additive, no `api_version` bump and no capability ID.
