@@ -541,17 +541,29 @@ owner look at the car, not say "failed". The field is left out in every other an
 without it means that CarLinko answered or that the command was not sent. It counts before every other
 field: after a `44` that was sent again without an answer it stands beside `status: "44"`.
 
+The other routes that change something follow the same rule, for their command or their setting: `POST
+/api/forcerefresh`, `/api/actemp`, `/api/seat`, `/api/targetsoc`, `/api/airduration`, `/api/alertconfig`,
+`/api/chargeschedule` and `/api/scheduledtravel`. The first build with the field had it on `/api/control`
+only.
+
 | How the command ended | Answer |
 |---|---|
 | CarLinko answered: done, refused (`status`, `reason`), car unreachable (`50043`), any other `code` | as before |
 | Bad opcode, missing ids, login failed, or a request that cannot be built | `ok: false` |
 | No connection: refused, timed out while connecting, no route, unknown host, certificate not trusted | `ok: false` |
-| No answer in `timeOut` + 8 s, or the connection broke | `ok: false`, `unanswered: true` |
+| No answer in time (see below), or the connection broke | `ok: false`, `unanswered: true` |
 | Something else answered: not JSON, or JSON without a `code` | `ok: false`, `unanswered: true` |
 | A second POST (after a login, a rejected frame or a `44`) ended in one of the last two ways | `ok: false`, `unanswered: true` |
 
-- It is about the owner's command only. The wake-up (`77`), a login and the authorisation-time frame
-  (`7801`) can go unanswered without it.
+- It is about the owner's command or setting only. The wake-up (`77`), a login, the authorisation-time
+  frame (`7801`) and the read of the car's equipment before `/api/actemp` and `/api/seat` can go unanswered
+  without it.
+- A settings route writes once per call, and once more only after CarLinko called the token stale. The
+  first of the two was not taken then, so the mark is about the second.
+- The wait for one answer is `timeOut` + 8 s on `/api/control`, `/api/actemp` and `/api/seat` (28 s without a
+  `timeOut`), 23 s on `/api/forcerefresh` and 20 s on the settings routes. A stale token adds a login (20 s at
+  most) and the same wait again; the climate routes read the car's equipment first when the last read is over
+  an hour old (20 s).
 - When the server cannot tell, it says `unanswered`. A connection lost during the TLS handshake, before
   the command was sent, looks the same as a lost answer and is marked too.
 - A redirect shows that the POST arrived. An error at the address it points to is marked, also one that
@@ -562,8 +574,9 @@ field: after a `44` that was sent again without an answer it stands beside `stat
 - With `confirm: true`, an error while the car's state is read back no longer turns an accepted command
   into `ok: false`. The answer stays `ok: true`, with `confirmed` and `changed` judged by the last state
   that was read, as when the read-back runs out of time.
-- `/api/actemp`, `/api/seat`, `/api/forcerefresh` and the settings routes do not carry the field. Their
-  `ok: false` with an `error` can still hide a request that arrived.
+- After an unanswered setting its value is not known. `/api/settings` reads CarLinko on every call;
+  `/api/controls` keeps `airDuration` for an hour and reads it again after an unanswered `/api/airduration`,
+  as it does after a successful one.
 
 Additive: no `api_version` bump and no capability ID. A build without the field cannot tell the two
 cases apart, and neither can its client. Checked by `tools/control_unanswered_selftest.py`.

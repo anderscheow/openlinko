@@ -672,31 +672,11 @@ def _frame_rejected(op, d):
     tail = str(d.get("data") or "").split("__")[-1].upper()
     return tail.startswith("74") and len(tail) == 4
 
-def _never_left(e):
-    """True when exception `e` out of requests.post() proves that the request it is about was not sent:
-    no connection, a certificate that does not verify, or a header or time limit Python refuses first.
-    Anything else may have come after the send, a connection lost during the TLS handshake included:
-    requests reports that one exactly like a lost answer."""
-    import ssl, requests
-    from urllib3.exceptions import NewConnectionError, SSLError
-    if isinstance(e, (requests.exceptions.ConnectTimeout, UnicodeEncodeError, OverflowError)):
-        return True
-    cause = getattr(e.args[0] if e.args else None, "reason", None)     # urllib3's MaxRetryError
-    # Through a proxy the cause is one level down. ProxyError alone proves nothing: urllib3 1.26 uses it
-    # for a connection lost after the send as well.
-    cause = getattr(cause, "original_error", cause)
-    return isinstance(cause, NewConnectionError) or (
-        isinstance(cause, SSLError) and bool(cause.args)
-        and isinstance(cause.args[0], ssl.SSLCertVerificationError))
-
 def _send_control_once(vid, dsn, data, timeout):
     """One POST of `data` to remoteControl. Returns (reply, relogin): relogin is True when the
-    token was stale and the reply is the one after a fresh login.
-
-    When the POST may have reached CarLinko and no answer of CarLinko's came back, the exception has
-    `unanswered` = True, or the reply has it as a key. Decided here and not by the callers, because the
-    login and the vehicle lookup fail with the same exceptions and say nothing about the command."""
-    import auth, requests, urllib3
+    token was stale and the reply is the one after a fresh login. A POST without an answer of
+    CarLinko's is marked `unanswered`, on the exception or as a key of the reply: see auth.send()."""
+    import auth
     body = {"vehicleId": vid, "deviceSn": dsn, "data": data, "timeOut": timeout}
     def _post(tok):
         ts = auth.now_ms()
@@ -705,19 +685,8 @@ def _send_control_once(vid, dsn, data, timeout):
         sig = base64.b64encode(hmac.new(auth.SIGN_KEY, msg, hashlib.sha256).digest()).decode()
         h = {"timestamp": ts, "signature": sig, "user-agent": "Dart/3.10 (dart:io)",
              "content-type": "application/json", "language": "en", "token": tok}
-        url, limit = auth.api_base() + "/user/vehicle/remoteControl", timeout + 8
-        payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
-        # Built once without sending: a bad URL, header or time limit fails here, before the `try`.
-        requests.Session().prepare_request(requests.Request("POST", url, data=payload, headers=h))
-        urllib3.Timeout(connect=limit, read=limit)
-        got = []       # any response, a redirect included: the command is out, whatever fails after it
-        try:
-            return requests.post(url, data=payload, headers=h, timeout=limit,
-                                 hooks={"response": lambda r, **k: got.append(1)}).json()
-        except Exception as e:
-            if got or not _never_left(e):
-                e.unanswered = True
-            raise
+        return auth.send("POST", auth.api_base() + "/user/vehicle/remoteControl",
+                         json.dumps(body, separators=(",", ":"), ensure_ascii=False), h, timeout + 8)
     d = _post(_read_token())
     # stale token -> relogin once. 9997 = 登录失效 (login expired), the one CarLinko actually returns.
     relogin = isinstance(d, dict) and str(d.get("code")) in ("9997", "40001", "40003", "401", "1001", "1002")
@@ -727,14 +696,7 @@ def _send_control_once(vid, dsn, data, timeout):
             d = {"code": "-1", "msg": f"relogin failed: {e}"}
             if getattr(e, "unanswered", False):
                 d["unanswered"] = True
-    # Every answer of CarLinko's is an object with a `code`; other JSON is a proxy's or a gateway's.
-    try:
-        if d.get("code") in (None, ""):
-            d["unanswered"] = True
-    except AttributeError as e:                        # not even an object
-        e.unanswered = True
-        raise
-    return d, relogin
+    return auth.own_answer(d), relogin
 
 def _log_control(opcode, d, frame, t0, relogin):
     """One log line per POST, so a plain retry after a rejected frame shows as its own line."""
@@ -812,6 +774,15 @@ def _with_verdict(res, op, d):
         res["mode"] = d["mode"]
     if reached and byte == "00":
         res["confirmed"] = True
+    if d.get("unanswered") and not res["ok"]:
+        res["unanswered"] = True
+    return res
+
+def _failed(e, limit=180):
+    """The answer of a route whose command or setting ended in exception `e`."""
+    res = {"ok": False, "error": str(e)[:limit]}
+    if getattr(e, "unanswered", False):                    # set by auth.send(): it may have arrived
+        res["unanswered"] = True
     return res
 
 # ---- climate opcodes: encoded and checked against the car's caps HERE, so no client builds bytes ----
@@ -928,8 +899,6 @@ def control_and_confirm(op, timeout=20, wake=True, settle=18.0):
             _log_exception("control wake command failed", e, logging.WARNING)
     d = send_control(op, timeout)
     res = {**control_result(op, d), "state_before": before, "expect": _opcode_expect(op)}
-    if d.get("unanswered"):
-        res["unanswered"] = True
     if not res["ok"]:
         res.update(state_after=before, changed=[], confirmed=False)
         return res
@@ -4127,12 +4096,13 @@ class H(BaseHTTPRequestHandler):
             try:
                 op = str(_creds().get("refresh_opcode") or "77")   # 0x77 = CarLinko's own "initializing car"
                 d = send_control(op, 15)
-                self._send(200, json.dumps({"ok": str(d.get("code")) == "0000",
-                                            "code": d.get("code"), "msg": d.get("msg")}).encode(),
-                           "application/json")
+                res = {"ok": str(d.get("code")) == "0000", "code": d.get("code"), "msg": d.get("msg")}
+                if d.get("unanswered") and not res["ok"]:
+                    res["unanswered"] = True
+                self._send(200, json.dumps(res).encode(), "application/json")
             except Exception as e:
                 _log_exception("%s %s failed" % (self.command, path), e)
-                self._send(200, json.dumps({"ok": False, "error": str(e)[:160]}).encode(), "application/json")
+                self._send(200, json.dumps(_failed(e, 160)).encode(), "application/json")
             return
         if path == "/api/control":                     # fire a remote-control opcode at the car
             if not self._authed():
@@ -4151,16 +4121,10 @@ class H(BaseHTTPRequestHandler):
                                               wake=body.get("wake", True))
                     self._send(200, json.dumps(res).encode(), "application/json"); return
                 d = send_control(op, body.get("timeOut") or 20)
-                res = control_result(op, d)
-                if d.get("unanswered"):
-                    res["unanswered"] = True
-                self._send(200, json.dumps(res).encode(), "application/json")
+                self._send(200, json.dumps(control_result(op, d)).encode(), "application/json")
             except Exception as e:
                 _log_exception("%s %s failed" % (self.command, path), e)
-                res = {"ok": False, "error": str(e)[:180]}
-                if getattr(e, "unanswered", False):    # may have reached CarLinko, whose answer never came
-                    res["unanswered"] = True
-                self._send(200, json.dumps(res).encode(), "application/json")
+                self._send(200, json.dumps(_failed(e)).encode(), "application/json")
             return
         if path in ("/api/actemp", "/api/seat"):       # climate opcodes -- the server encodes + checks them
             if not self._authed():
@@ -4177,7 +4141,7 @@ class H(BaseHTTPRequestHandler):
                        {**control_result(op, send_control(op, body.get("timeOut") or 20)), "opcode": op})
             except Exception as e:
                 _log_exception("%s %s failed" % (self.command, path), e)
-                res = {"ok": False, "error": str(e)[:180]}
+                res = _failed(e)
             self._send(200, json.dumps(res).encode(), "application/json")
             return
         # CarLinko extended writes (bodies captured from the app). They default to a PREVIEW
@@ -4195,9 +4159,7 @@ class H(BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(n).decode() or "{}")
                 confirm = bool(body.get("confirm"))
                 if   path == "/api/targetsoc":      res = clx.set_target_soc(int(body.get("targetSoc")), confirm)
-                elif path == "/api/airduration":
-                    res = clx.set_air_duration(int(body.get("minutes")), confirm)
-                    if res.get("ok"): _VEH_CACHE["t"] = 0.0     # caps carry airDuration -- re-read it
+                elif path == "/api/airduration":    res = clx.set_air_duration(int(body.get("minutes")), confirm)
                 elif path == "/api/alertconfig":    res = clx.set_alert(body.get("configName"),
                                                                         bool(body.get("enabled")), confirm)
                 elif path == "/api/chargeschedule": res = clx.set_charge_schedule(
@@ -4209,7 +4171,9 @@ class H(BaseHTTPRequestHandler):
                     int(body.get("minute", 0)), body.get("week"), confirm)
             except Exception as e:
                 _log_exception("%s %s failed" % (self.command, path), e)
-                res = {"ok": False, "error": str(e)[:180]}
+                res = _failed(e)
+            if path == "/api/airduration" and (res.get("ok") or res.get("unanswered")):
+                _VEH_CACHE["t"] = 0.0                  # caps carry airDuration -- re-read it
             self._send(200, json.dumps(res).encode(), "application/json")
             return
         if path.startswith("/api/hu/"):                # head unit add-ons: find + install over local ADB

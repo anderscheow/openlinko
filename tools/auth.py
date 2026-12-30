@@ -8,7 +8,7 @@ NOT validated by the server (tested: login succeeds with it absent/empty/garbage
 Credentials come from creds.json next to this file (NOT committed):
   {"email": "...", "password": "...", "region": "sea"}
 """
-import os, json, time, hmac, hashlib, base64, socket
+import os, json, time, hmac, hashlib, base64, socket, ssl
 
 # Force IPv4 (same reason as logger: some hosts resolve AAAA and hang).
 _orig_gai = socket.getaddrinfo
@@ -16,7 +16,7 @@ def _gai_v4(host, port, family=0, *a, **k):
     return _orig_gai(host, port, socket.AF_INET, *a, **k) or _orig_gai(host, port, family, *a, **k)
 socket.getaddrinfo = _gai_v4
 
-import requests
+import requests, urllib3
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _DATA = os.environ.get("CARLINKO_DATA") or HERE   # Docker mounts a data dir here; else alongside the code
@@ -72,6 +72,53 @@ def headers_for(params, token=None):
     if token:
         h["token"] = token
     return h
+
+# ---- a request that changes something: a command to the car, a setting ----
+def never_left(e):
+    """True when exception `e` out of requests proves that the request it is about was not sent: no
+    connection, a certificate that does not verify, or a header or time limit Python refuses first.
+    Anything else may have come after the send, a connection lost during the TLS handshake included:
+    requests reports that one exactly like a lost answer."""
+    if isinstance(e, (requests.exceptions.ConnectTimeout, UnicodeEncodeError, OverflowError)):
+        return True
+    cause = getattr(e.args[0] if e.args else None, "reason", None)     # urllib3's MaxRetryError
+    # Through a proxy the cause is one level down. ProxyError alone proves nothing: urllib3 1.26 uses it
+    # for a connection lost after the send as well.
+    cause = getattr(cause, "original_error", cause)
+    return isinstance(cause, urllib3.exceptions.NewConnectionError) or (
+        isinstance(cause, urllib3.exceptions.SSLError) and bool(cause.args)
+        and isinstance(cause.args[0], ssl.SSLCertVerificationError))
+
+def send(method, url, payload, headers, timeout):
+    """One POST or PUT of `payload` that changes something. Returns the JSON that came back: pass the
+    one that decides through own_answer().
+
+    When the request may have reached CarLinko and no answer of CarLinko's came back, the exception has
+    `unanswered` = True. Decided here and not by the callers, because a login and a read before the
+    request fail with the same exceptions and say nothing about it."""
+    # Built once without sending: a bad URL, header or time limit fails here, before the `try`.
+    requests.Session().prepare_request(requests.Request(method, url, data=payload, headers=headers))
+    urllib3.Timeout(connect=timeout, read=timeout)
+    got = []           # any response, a redirect included: the request is out, whatever fails after it
+    try:
+        return getattr(requests, method.lower())(
+            url, data=payload, headers=headers, timeout=timeout,
+            hooks={"response": lambda r, **k: got.append(1)}).json()
+    except Exception as e:
+        if got or not never_left(e):
+            e.unanswered = True
+        raise
+
+def own_answer(d):
+    """`d`, the JSON send() returned, marked `unanswered` when it is not CarLinko's: every answer of
+    CarLinko's is an object with a `code`, other JSON is a proxy's or a gateway's."""
+    try:
+        if d.get("code") in (None, ""):
+            d["unanswered"] = True
+    except AttributeError as e:                        # not even an object
+        e.unanswered = True
+        raise
+    return d
 
 # ---- login guard ----
 # Every automatic re-login (logger on a 9997, the server on a stale token) goes through here. Without

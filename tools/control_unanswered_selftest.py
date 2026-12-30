@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Checks for `unanswered` in the answer of POST /api/control: true when the owner's command may have
-reached CarLinko and CarLinko's own answer did not come back, left out in every other case. The real
-HTTP handler and the real `requests` talk to a fake CarLinko on localhost; nothing here reaches the
-network or touches real data.
+"""Checks for `unanswered` in the answer of POST /api/control and of the other routes that change
+something (ROUTES): true when the owner's command may have reached CarLinko and CarLinko's own answer
+did not come back, left out in every other case. The real HTTP handler and the real `requests` talk to a
+fake CarLinko on localhost; nothing here reaches the network or touches real data.
 
     python3 tools/control_unanswered_selftest.py
 """
@@ -39,6 +39,27 @@ AWAKE = {"code": "0000", "data": "x__77" + "00" * 23}
 AUTH_OK = {"code": "0000", "data": "x__780100"}
 OFF, ON = {"ac_on": False}, {"ac_on": True}
 
+SETTING = "PUT /user/device/manage/"
+ROUTES = {                                     # beside /api/control: a body for it, and what goes out
+    "/api/forcerefresh": ({}, "77"),
+    "/api/actemp": ({"celsius": 22}, "7411AC"),
+    "/api/seat": ({"kind": "heat", "seat": "left", "level": 1}, "741501"),
+    "/api/targetsoc": ({"targetSoc": 90, "confirm": True}, SETTING + "targetSoc"),
+    "/api/airduration": ({"minutes": 15, "confirm": True}, SETTING + "airDuration"),
+    "/api/alertconfig": ({"configName": "BATTERY_ANOMALY", "enabled": False, "confirm": True},
+                         SETTING + "terminalNoticeConfig"),
+    "/api/chargeschedule": ({"enabled": True, "hour": 1, "confirm": True}, SETTING + "batterySchedule"),
+    "/api/scheduledtravel": ({"enabled": True, "hour": 7, "confirm": True}, SETTING + "terminalNoticeConfig"),
+}
+VEHICLE_RAW = server._vehicle_raw              # Base replaces it
+
+
+def vehicle(minutes=10):
+    """An answer to GET /user/vehicle, for a car with a settable A/C temperature, run time and seat heat."""
+    ac = {"SetTemperature": True, "SetTemperatureMin": 16, "SetTemperatureMax": 30, "TemperatureStepValue": 0.5,
+          "SetDuration": True, "DriverHeater": True, "LeftHeaterList": [True] * 3}
+    return {"code": "0000", "data": [{"vehicleControlConfig": {"A/C": ac}, "airDuration": minutes}]}
+
 # How the fake may treat a request it has read in full, beside a dict (answered as JSON)
 SILENT, DROP, HALF = "silent", "drop", "half"
 
@@ -65,7 +86,8 @@ class Redirect:
 
 
 class FakeCarLinko:
-    """Answers remoteControl POSTs from `steps`, in order, and keeps the opcodes it was sent."""
+    """Answers requests from `steps`, in order, and keeps what it was sent: the opcode of a remoteControl
+    POST, the method and path of anything else."""
 
     def __init__(self):
         self.steps, self.sent = [], []
@@ -92,13 +114,15 @@ class FakeCarLinko:
             if self.hang_up:
                 return
             f = conn.makefile("rb")
-            length = 0
+            head, length = [], 0
             for line in iter(f.readline, b"\r\n"):
                 if not line:
                     return                     # nothing was sent on this connection
+                head.append(line.decode())
                 if line.lower().startswith(b"content-length:"):
                     length = int(line.split(b":")[1])
-            self.sent.append(json.loads(f.read(length))["data"])
+            body = json.loads(f.read(length) or "{}")
+            self.sent.append(body["data"] if "data" in body else " ".join(head[0].split()[:2]))
             step = self.steps.pop(0)
             if step is SILENT:
                 self.done.wait(10)
@@ -115,7 +139,7 @@ class FakeCarLinko:
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self.write_creds(vehicle_id="V1", device_sn="SN")
+        self.write_creds(vehicle_id="1", device_sn="SN")
         with open(auth.TOKEN_FILE, "w") as f:
             f.write("tok")                     # fresh: a 0x44 does not log in again
         self.fake = FakeCarLinko()
@@ -164,9 +188,10 @@ class Base(unittest.TestCase):
         return self.post("/api/control", {"data": op, **body}, *steps)
 
     def post(self, path, body, *steps):
+        """POST `body` to the server, or GET when it is None, while the fake answers with `steps`."""
         self.fake.steps, self.fake.sent = list(steps), []
         req = urllib.request.Request("http://127.0.0.1:%d%s" % (self.httpd.server_port, path),
-                                     data=json.dumps(body).encode())
+                                     data=None if body is None else json.dumps(body).encode())
         with urllib.request.urlopen(req, timeout=30) as r:
             self.assertEqual(r.status, 200)
             return json.load(r)
@@ -255,9 +280,10 @@ class NoAnswer(Base):
         self.assertUnanswered(self.control(), [])
 
     def test_a_connection_lost_behind_a_proxy(self):
-        lost = urllib3.exceptions.ProxyError("Unable to connect to proxy", ConnectionResetError(errno.ECONNRESET, "reset"))
+        lost = urllib3.exceptions.ProxyError("Unable to connect to proxy",
+                                             ConnectionResetError(errno.ECONNRESET, "reset"))
         error = requests.exceptions.ProxyError(urllib3.exceptions.MaxRetryError(None, "/", lost))
-        self.assertIs(server._never_left(error), False)
+        self.assertIs(auth.never_left(error), False)
         self.through_a_proxy(self.fake.port)
         self.assertUnanswered(self.control(DROP), [OP])
 
@@ -308,18 +334,6 @@ class Answered(Base):
 
     def test_an_answer_after_a_redirect(self):
         self.assertAnswered(self.control(Redirect(307, self.base), ack("00")), [OP, OP], ok=True)
-
-    def test_the_climate_routes_do_not_have_the_field(self):
-        self.patch(server, "control_caps", return_value={
-            "ac": {"temp": True, "min": 16, "max": 30, "step": 0.5},
-            "seats": {"heat": {"left": 3, "right": 3, "rear": 0}}})
-        for path, body in (("/api/actemp", {"celsius": 22}),
-                           ("/api/seat", {"kind": "heat", "seat": "left", "level": 1})):
-            for lost in (DROP, {}):
-                with self.subTest(path, lost=lost):
-                    res = self.post(path, body, lost)
-                    self.assertEqual(len(self.fake.sent), 1, res)
-                    self.assertAnswered(res, self.fake.sent)
 
 
 class SecondTries(Base):
@@ -414,6 +428,120 @@ class Confirm(Base):
                 self.assertNotIn("error", res)
                 self.assertEqual((res["status"], res["confirmed"], res["changed"], res["state_after"]),
                                  ("00", False, [], OFF))
+
+
+class OtherRoutes(Base):
+    """Every other route that changes something keeps the rule of /api/control."""
+
+    def setUp(self):
+        super().setUp()
+        self.patch(server, "_vehicle_raw", VEHICLE_RAW)
+        self.patch(server, "_VEH_CACHE", {"t": time.time(), "v": vehicle()["data"][0]})
+
+    def on_every_route(self, check, **about):
+        """check(send, out): send(*steps) calls the route, `out` is what it sends to CarLinko."""
+        for path, (body, out) in ROUTES.items():
+            with self.subTest(path, **about):
+                server._VEH_CACHE["t"] = time.time()          # /api/airduration has it read again
+                check(lambda *steps: self.post(path, body, *steps), out)
+
+    def test_nothing_left(self):
+        self.base = "http://127.0.0.1:%d" % closed_port()
+        self.on_every_route(lambda send, out: self.assertAnswered(send(), []))
+        with patch("urllib3.util.connection.create_connection", side_effect=socket.timeout("timed out")):
+            self.on_every_route(lambda send, out: self.assertAnswered(send(), []))
+
+    def test_answer_time_out(self):
+        request = requests.Session.request
+        self.patch(requests.Session, "request", lambda *a, **k: request(*a, **{**k, "timeout": 0.3}))
+        self.on_every_route(lambda send, out: self.assertUnanswered(send(SILENT), [out]))
+
+    def test_no_answer_of_carlinkos(self):
+        for lost in (DROP, HALF, Raw("<html>Bad Gateway</html>"), [], None, {"status": 500}, {"code": ""}):
+            self.on_every_route(lambda send, out: self.assertUnanswered(send(lost), [out]), lost=lost)
+
+    def test_a_redirect_to_an_address_that_cannot_be_reached(self):
+        for status in (302, 307):
+            away = Redirect(status, "http://127.0.0.1:%d/" % closed_port())
+            self.on_every_route(lambda send, out: self.assertUnanswered(send(away), [out]), status=status)
+
+    def test_only_the_mark_is_new(self):
+        lost = requests.ReadTimeout("read timed out " * 20)       # and the text is cut where it always was
+        with patch("requests.post", side_effect=lost), patch("requests.put", side_effect=lost):
+            self.on_every_route(lambda send, out: self.assertEqual(
+                send(), {"ok": False, "error": str(lost)[:160 if out == "77" else 180], "unanswered": True}))
+
+    def test_an_answer(self):
+        for reply in ({"code": "500", "msg": "system error"}, OFFLINE):
+            self.on_every_route(lambda send, out: self.assertAnswered(send(reply), [out]), reply=reply)
+        done = {"code": "0000", "msg": "OK", "data": None}
+        self.on_every_route(lambda send, out: self.assertAnswered(send(done), [out], ok=True))
+
+    def test_a_stale_token(self):
+        done = {"code": "0000", "msg": "OK", "data": None}
+        self.on_every_route(lambda send, out: self.assertAnswered(send(STALE, done), [out, out], ok=True))
+        for lost in (DROP, [], {}):
+            self.on_every_route(lambda send, out: self.assertUnanswered(send(STALE, lost), [out, out]), lost=lost)
+        self.login.side_effect = requests.ReadTimeout("login timed out")      # the write was not taken
+        self.on_every_route(lambda send, out: self.assertAnswered(send(STALE), [out]))
+
+    def test_a_preview_and_a_value_that_is_not_allowed_send_nothing(self):
+        for path, (body, out) in ROUTES.items():
+            if out.startswith(SETTING):
+                with self.subTest(path):
+                    self.assertAnswered(self.post(path, {**body, "confirm": False}), [], ok=None)
+        for path, body in (("/api/actemp", {"celsius": 99}),
+                           ("/api/seat", {"kind": "heat", "seat": "rear", "level": 1}),
+                           ("/api/targetsoc", {"confirm": True}),
+                           ("/api/airduration", {"minutes": 7, "confirm": True})):
+            with self.subTest(path, body=body):
+                self.assertAnswered(self.post(path, body), [])
+
+    def test_the_mark_is_not_about_a_read_before_the_command(self):
+        for path in ("/api/actemp", "/api/seat"):
+            body, out = ROUTES[path]
+            for lost in (DROP, Raw("<html>")):
+                with self.subTest(path, lost=lost):
+                    server._VEH_CACHE["t"] = 0.0
+                    self.assertAnswered(self.post(path, body, lost), ["GET /user/vehicle"])
+                    self.assertUnanswered(self.post(path, body, vehicle(), lost), ["GET /user/vehicle", out])
+
+    def test_a_read_has_no_mark(self):
+        for path, out in (("/api/carloc", "POST /maps/deviceLocate"),
+                          ("/api/settings", "GET /user/device/manage/terminalNoticeConfig/1")):
+            for lost in (DROP, {}):
+                with self.subTest(path, lost=lost):
+                    self.assertAnswered(self.post(path, None, lost), [out])
+
+    def test_the_climate_routes_after_a_44(self):
+        body, out = ROUTES["/api/actemp"]
+        self.old_token()
+        res = self.post("/api/actemp", body, ack("44", out), DROP)
+        self.assertUnanswered(res, [out, out])
+        self.assertEqual((res["status"], res["opcode"]), ("44", out))
+        self.car_wants_the_time()
+        server._VEH_CACHE["t"] = 0.0
+        self.patch(server, "control_caps", return_value={"ac": {"temp": True, "min": 16, "max": 30, "step": 0.5}})
+        with open(auth.TOKEN_FILE, "w") as f:
+            f.write("tok")
+        self.assertAnswered(self.post("/api/actemp", body, ack("44", out), DROP), [out, "7801-time"])
+
+    def test_the_mark_stands_beside_ok_false_only(self):
+        self.write_creds(vehicle_id="1", device_sn="SN", refresh_opcode=OP)
+        self.old_token()                       # both replies are `ok: true` by the rules of the two routes
+        self.assertAnswered(self.post("/api/forcerefresh", {}, ack("44"), DROP), [OP, OP], ok=True)
+        self.assertAnswered(self.control(ack("44FF"), DROP), [OP, OP], ok=True)
+
+    def test_the_run_time_is_read_again_when_it_may_have_changed(self):
+        body, out = ROUTES["/api/airduration"]
+        for reply, again in ((DROP, True), ({}, True), ({"code": "0000"}, True), (OFFLINE, False)):
+            with self.subTest(reply=reply):
+                server._VEH_CACHE.update(t=time.time(), v=vehicle(10)["data"][0])
+                self.post("/api/airduration", body, reply)
+                self.assertEqual(self.fake.sent, [out])
+                caps = self.post("/api/controls", None, vehicle(15))["caps"]
+                self.assertEqual(self.fake.sent, ["GET /user/vehicle"] if again else [])
+                self.assertEqual(caps["ac"]["airDuration"], 15 if again else 10)
 
 
 if __name__ == "__main__":
