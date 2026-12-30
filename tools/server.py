@@ -632,6 +632,8 @@ def send_control(opcode, timeout=20):
             d["relogged"] = True
         except Exception as e:
             d["relogin_error"] = str(e)[:160]          # the 0x44 stands; `d` is still the first reply
+            if getattr(e, "unanswered", False):        # the resend did go out: 0x44 is not the last word
+                d["unanswered"] = True
             LOG.warning("control %s: no resend after 0x44 (%s)", opcode, d["relogin_error"])
     return d
 
@@ -670,10 +672,31 @@ def _frame_rejected(op, d):
     tail = str(d.get("data") or "").split("__")[-1].upper()
     return tail.startswith("74") and len(tail) == 4
 
+def _never_left(e):
+    """True when exception `e` out of requests.post() proves that the request it is about was not sent:
+    no connection, a certificate that does not verify, or a header or time limit Python refuses first.
+    Anything else may have come after the send, a connection lost during the TLS handshake included:
+    requests reports that one exactly like a lost answer."""
+    import ssl, requests
+    from urllib3.exceptions import NewConnectionError, SSLError
+    if isinstance(e, (requests.exceptions.ConnectTimeout, UnicodeEncodeError, OverflowError)):
+        return True
+    cause = getattr(e.args[0] if e.args else None, "reason", None)     # urllib3's MaxRetryError
+    # Through a proxy the cause is one level down. ProxyError alone proves nothing: urllib3 1.26 uses it
+    # for a connection lost after the send as well.
+    cause = getattr(cause, "original_error", cause)
+    return isinstance(cause, NewConnectionError) or (
+        isinstance(cause, SSLError) and bool(cause.args)
+        and isinstance(cause.args[0], ssl.SSLCertVerificationError))
+
 def _send_control_once(vid, dsn, data, timeout):
     """One POST of `data` to remoteControl. Returns (reply, relogin): relogin is True when the
-    token was stale and the reply is the one after a fresh login."""
-    import auth, requests
+    token was stale and the reply is the one after a fresh login.
+
+    When the POST may have reached CarLinko and no answer of CarLinko's came back, the exception has
+    `unanswered` = True, or the reply has it as a key. Decided here and not by the callers, because the
+    login and the vehicle lookup fail with the same exceptions and say nothing about the command."""
+    import auth, requests, urllib3
     body = {"vehicleId": vid, "deviceSn": dsn, "data": data, "timeOut": timeout}
     def _post(tok):
         ts = auth.now_ms()
@@ -682,15 +705,35 @@ def _send_control_once(vid, dsn, data, timeout):
         sig = base64.b64encode(hmac.new(auth.SIGN_KEY, msg, hashlib.sha256).digest()).decode()
         h = {"timestamp": ts, "signature": sig, "user-agent": "Dart/3.10 (dart:io)",
              "content-type": "application/json", "language": "en", "token": tok}
-        return requests.post(auth.api_base() + "/user/vehicle/remoteControl",
-                             data=json.dumps(body, separators=(",", ":"), ensure_ascii=False),
-                             headers=h, timeout=timeout + 8).json()
+        url, limit = auth.api_base() + "/user/vehicle/remoteControl", timeout + 8
+        payload = json.dumps(body, separators=(",", ":"), ensure_ascii=False)
+        # Built once without sending: a bad URL, header or time limit fails here, before the `try`.
+        requests.Session().prepare_request(requests.Request("POST", url, data=payload, headers=h))
+        urllib3.Timeout(connect=limit, read=limit)
+        got = []       # any response, a redirect included: the command is out, whatever fails after it
+        try:
+            return requests.post(url, data=payload, headers=h, timeout=limit,
+                                 hooks={"response": lambda r, **k: got.append(1)}).json()
+        except Exception as e:
+            if got or not _never_left(e):
+                e.unanswered = True
+            raise
     d = _post(_read_token())
     # stale token -> relogin once. 9997 = 登录失效 (login expired), the one CarLinko actually returns.
-    relogin = str(d.get("code")) in ("9997", "40001", "40003", "401", "1001", "1002")
+    relogin = isinstance(d, dict) and str(d.get("code")) in ("9997", "40001", "40003", "401", "1001", "1002")
     if relogin:
         try: d = _post(auth.login())
-        except Exception as e: d = {"code": "-1", "msg": f"relogin failed: {e}"}
+        except Exception as e:
+            d = {"code": "-1", "msg": f"relogin failed: {e}"}
+            if getattr(e, "unanswered", False):
+                d["unanswered"] = True
+    # Every answer of CarLinko's is an object with a `code`; other JSON is a proxy's or a gateway's.
+    try:
+        if d.get("code") in (None, ""):
+            d["unanswered"] = True
+    except AttributeError as e:                        # not even an object
+        e.unanswered = True
+        raise
     return d, relogin
 
 def _log_control(opcode, d, frame, t0, relogin):
@@ -712,7 +755,7 @@ def _reply_tail(d):
 
 def _reply_extras(d):
     """Names, never values, of any reply field beyond code/msg/data, so one CarLinko adds shows up."""
-    extra = sorted(set(d) - {"code", "msg", "data"})
+    extra = sorted(set(d) - {"code", "msg", "data", "unanswered"})     # `unanswered` is our own mark
     return " extra=%s" % ",".join(map(str, extra)) if extra else ""
 
 def _ack_status(op, d):
@@ -885,6 +928,8 @@ def control_and_confirm(op, timeout=20, wake=True, settle=18.0):
             _log_exception("control wake command failed", e, logging.WARNING)
     d = send_control(op, timeout)
     res = {**control_result(op, d), "state_before": before, "expect": _opcode_expect(op)}
+    if d.get("unanswered"):
+        res["unanswered"] = True
     if not res["ok"]:
         res.update(state_after=before, changed=[], confirmed=False)
         return res
@@ -897,16 +942,19 @@ def control_and_confirm(op, timeout=20, wake=True, settle=18.0):
     field = exp.get("field") if exp else None   # None here = unmapped -> watch for ANY change
     deadline = time.time() + max(4.0, settle)
     after = before
-    while time.time() < deadline:
-        if not DEMO:
-            live_poll()
-        after = _latest_body_state()
-        if after and before:
-            if field and after.get(field) != before.get(field):
-                break
-            if field is None and after != before:
-                break
-        time.sleep(3.5)
+    try:
+        while time.time() < deadline:
+            if not DEMO:
+                live_poll()
+            after = _latest_body_state()
+            if after and before:
+                if field and after.get(field) != before.get(field):
+                    break
+                if field is None and after != before:
+                    break
+            time.sleep(3.5)
+    except Exception as e:                    # the car took the command: only the look at it failed
+        _log_exception("control read-back failed", e, logging.WARNING)
     changed = [k for k in (after or {}) if (before or {}).get(k) != (after or {}).get(k)]
     res.update(state_after=after, changed=changed)
     if field and after:
@@ -4103,10 +4151,16 @@ class H(BaseHTTPRequestHandler):
                                               wake=body.get("wake", True))
                     self._send(200, json.dumps(res).encode(), "application/json"); return
                 d = send_control(op, body.get("timeOut") or 20)
-                self._send(200, json.dumps(control_result(op, d)).encode(), "application/json")
+                res = control_result(op, d)
+                if d.get("unanswered"):
+                    res["unanswered"] = True
+                self._send(200, json.dumps(res).encode(), "application/json")
             except Exception as e:
                 _log_exception("%s %s failed" % (self.command, path), e)
-                self._send(200, json.dumps({"ok": False, "error": str(e)[:180]}).encode(), "application/json")
+                res = {"ok": False, "error": str(e)[:180]}
+                if getattr(e, "unanswered", False):    # may have reached CarLinko, whose answer never came
+                    res["unanswered"] = True
+                self._send(200, json.dumps(res).encode(), "application/json")
             return
         if path in ("/api/actemp", "/api/seat"):       # climate opcodes -- the server encodes + checks them
             if not self._authed():

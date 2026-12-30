@@ -48,3 +48,9 @@
   never had a fix: three reads, then one a day for two more days, then it closes; the dashboard reports
   `status: "unsupported"` meanwhile, and switching location off and on again asks once more. Position logic is
   pirates-killer's (upstream #25), the switch is this fork's.
+- `POST /api/control` adds `unanswered: true` beside `ok: false` when the command may have reached CarLinko
+  and no answer of CarLinko's came back (time ran out, connection broke, unreadable answer), so a client can
+  say "no reply" instead of "failed". Left out in every other answer; nothing is sent again. Additive, no
+  `api_version` bump and no capability ID.
+- With `confirm: true`, an error while reading the car's state back no longer reports an accepted command as
+  `ok: false`: the answer stays `ok: true`, with `confirmed` judged by the last state that was read.
