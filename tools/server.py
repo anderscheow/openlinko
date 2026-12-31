@@ -261,11 +261,14 @@ def _read_token():
 
 def _vehicle_raw(force=False):
     """First vehicle object from /user/vehicle (carries vehicleControlConfig + remoteControls).
-    Cached ~1h -- the control-capability set is a per-model constant, not live telemetry."""
+    Cached ~1h -- the control-capability set is a per-model constant, not live telemetry. Only
+    `airDuration` is a setting: see _run_time_changed()."""
     import auth, requests
     with _VEH_FETCH_LOCK:
-        if not force and _VEH_CACHE["v"] is not None and (time.time() - _VEH_CACHE["t"]) < 3600:
-            return _VEH_CACHE["v"]
+        changes, age = _VEH_CACHE.get("changes", 0), time.time() - _VEH_CACHE["t"]
+        kept = _VEH_CACHE["v"] if not force and age < 3600 else None
+        if kept is not None and (age < 60 or not _VEH_CACHE.get("unsure")):
+            return kept
 
         def _fetch(token):
             response = requests.get(auth.api_base() + "/user/vehicle",
@@ -282,7 +285,14 @@ def _vehicle_raw(force=False):
                 except (TypeError, ValueError): return None
             return vehicle if isinstance(config, dict) and config else None
 
-        vehicle = _fetch(_read_token())
+        if kept is not None:                   # the second read after an unanswered change: one try, no login
+            _VEH_CACHE["unsure"] = False
+            try: vehicle = _fetch(open(auth.TOKEN_FILE).read().strip())
+            except Exception: vehicle = None
+            if vehicle is None:
+                return kept
+        else:
+            vehicle = _fetch(_read_token())
         if vehicle is None:
             # An expired CarLinko token can return code 0000 with data: [], so
             # checking the response code alone leaves every control disabled.
@@ -294,7 +304,18 @@ def _vehicle_raw(force=False):
             raise RuntimeError("vehicle controls unavailable after token refresh")
         _VEH_CACHE["v"] = vehicle
         _VEH_CACHE["t"] = time.time()
+        if _VEH_CACHE.get("changes", 0) != changes:            # a change ended during this read
+            _VEH_CACHE["t"] = 0.0
         return vehicle
+
+def _run_time_changed(unanswered):
+    """The A/C run time in _VEH_CACHE is, or may be, an old one: the next look reads it again, and a read
+    still under way is not kept either. CarLinko may store an `unanswered` change late, so the first read
+    after one is kept for a minute only."""
+    if unanswered:
+        _VEH_CACHE["unsure"] = True
+    _VEH_CACHE["changes"] = _VEH_CACHE.get("changes", 0) + 1   # before `t`, for a read that ends just now
+    _VEH_CACHE["t"] = 0.0
 
 def control_caps():
     """What THIS car can be told to do, straight from CarLinko's vehicleControlConfig -- so the
@@ -552,6 +573,7 @@ def _resend_after_auth_time(plain, data, d, vid, dsn, timeout):
     on its `780100` send `data` again. Returns the resend's reply (carrying `d`'s `mode`), or `d`
     itself when there was nothing to hand over or the car did not take it, so the 0x44 stands. 0x44 is
     a full verdict where nothing was actuated, so the resend cannot double a command."""
+    import auth
     if not _refused_44(plain, d):
         return d
     for frame in _auth_time_frames():
@@ -569,7 +591,7 @@ def _resend_after_auth_time(plain, data, d, vid, dsn, timeout):
     else:
         return d
     t0 = time.time()
-    resent, relogin = _send_control_once(vid, dsn, data, timeout)
+    resent, relogin = auth.second_try(d, lambda: _send_control_once(vid, dsn, data, timeout))
     _log_control(plain, resent, _frame_kind(plain, data), t0, relogin)
     resent["mode"] = d.get("mode")
     return resent
@@ -599,7 +621,7 @@ def send_control(opcode, timeout=20):
     d = {}
     for i, (mode, data) in enumerate(tries):
         t0 = time.time()
-        d, relogin = _send_control_once(vid, dsn, data, timeout)
+        d, relogin = auth.second_try(d, lambda: _send_control_once(vid, dsn, data, timeout))
         _log_control(opcode, d, _frame_kind(plain, data), t0, relogin)
         d["mode"] = mode if i == 0 else mode + "-fallback"
         if not _frame_rejected(plain, d):
@@ -626,7 +648,7 @@ def send_control(opcode, timeout=20):
                      "unknown" if age == float("inf") else "%d min" % (age // 60))
             _refresh_session()
             t0 = time.time()
-            d, _ = _send_control_once(vid, dsn, data, timeout)   # the same frame, `data` as last sent
+            d, _ = auth.second_try(d, lambda: _send_control_once(vid, dsn, data, timeout))   # same frame
             _log_control(opcode, d, _frame_kind(plain, data), t0, True)
             d["mode"] = mode
             d["relogged"] = True
@@ -691,7 +713,7 @@ def _send_control_once(vid, dsn, data, timeout):
     # stale token -> relogin once. 9997 = 登录失效 (login expired), the one CarLinko actually returns.
     relogin = isinstance(d, dict) and str(d.get("code")) in ("9997", "40001", "40003", "401", "1001", "1002")
     if relogin:
-        try: d = _post(auth.login())
+        try: d = auth.second_try(d, lambda: _post(auth.login()))
         except Exception as e:
             d = {"code": "-1", "msg": f"relogin failed: {e}"}
             if getattr(e, "unanswered", False):
@@ -4173,7 +4195,7 @@ class H(BaseHTTPRequestHandler):
                 _log_exception("%s %s failed" % (self.command, path), e)
                 res = _failed(e)
             if path == "/api/airduration" and (res.get("ok") or res.get("unanswered")):
-                _VEH_CACHE["t"] = 0.0                  # caps carry airDuration -- re-read it
+                _run_time_changed(res.get("unanswered"))       # caps carry airDuration -- re-read it
             self._send(200, json.dumps(res).encode(), "application/json")
             return
         if path.startswith("/api/hu/"):                # head unit add-ons: find + install over local ADB

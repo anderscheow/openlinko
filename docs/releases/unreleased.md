@@ -58,3 +58,8 @@
   `/api/alertconfig`, `/api/chargeschedule` and `/api/scheduledtravel` add the same `unanswered: true` by the
   same rule. After an unanswered `/api/airduration`, `/api/controls` reads the run time again instead of
   showing the old one for up to an hour. Additive, no `api_version` bump and no capability ID.
+- A server error (HTTP 5xx) is no longer taken for CarLinko's own answer, whatever `code` its JSON has:
+  `/api/control` and the eight routes above add `unanswered: true` to it. Which requests go out and every other
+  field stay the same.
+- After a change of the A/C run time, `/api/controls` no longer keeps minutes it was already reading when the
+  change ended, and after an unanswered change it reads them once more after a minute.

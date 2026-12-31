@@ -553,13 +553,19 @@ only.
 | No connection: refused, timed out while connecting, no route, unknown host, certificate not trusted | `ok: false` |
 | No answer in time (see below), or the connection broke | `ok: false`, `unanswered: true` |
 | Something else answered: not JSON, or JSON without a `code` | `ok: false`, `unanswered: true` |
-| A second POST (after a login, a rejected frame or a `44`) ended in one of the last two ways | `ok: false`, `unanswered: true` |
+| A server error: any HTTP 5xx, whatever `code` its JSON has, `50043` included | `ok: false`, `unanswered: true` |
+| A second POST (after a login, a rejected frame or a `44`) ended in one of the last three ways | `ok: false`, `unanswered: true` |
 
 - It is about the owner's command or setting only. The wake-up (`77`), a login, the authorisation-time
   frame (`7801`) and the read of the car's equipment before `/api/actemp` and `/api/seat` can go unanswered
   without it.
 - A settings route writes once per call, and once more only after CarLinko called the token stale. The
-  first of the two was not taken then, so the mark is about the second.
+  first of the two was not taken then, so the mark is about the second, except after a server error.
+- A server error proves nothing about the command, so its JSON does not count as CarLinko's answer. The mark
+  is all that changes: the rest of the answer, and whether a second POST follows, still come from the JSON,
+  as with HTTP 200. After a server error that led to a second POST only a success goes without the mark; a
+  refusal of the second says nothing about the first. JSON that reads as a success stays `ok: true`, without
+  the mark. A 4xx counts as CarLinko's answer. The first two builds with the field took a 5xx for one too.
 - The wait for one answer is `timeOut` + 8 s on `/api/control`, `/api/actemp` and `/api/seat` (28 s without a
   `timeOut`), 23 s on `/api/forcerefresh` and 20 s on the settings routes. A stale token adds a login (20 s at
   most) and the same wait again; the climate routes read the car's equipment first when the last read is over
@@ -569,14 +575,19 @@ only.
 - A redirect shows that the POST arrived. An error at the address it points to is marked, also one that
   is left unmarked on a first connection (refused, unknown host, certificate not trusted).
 - The server never sends a command again because an answer is missing.
-- `50043` is CarLinko's own answer, so it is not marked. Whether CarLinko can send it after it has passed
+- `50043` is CarLinko's own answer, so it is not marked (unless it comes with an HTTP 5xx). Whether CarLinko can send it after it has passed
   the command on to the car is not known.
 - With `confirm: true`, an error while the car's state is read back no longer turns an accepted command
   into `ok: false`. The answer stays `ok: true`, with `confirmed` and `changed` judged by the last state
   that was read, as when the read-back runs out of time.
 - After an unanswered setting its value is not known. `/api/settings` reads CarLinko on every call;
   `/api/controls` keeps `airDuration` for an hour and reads it again after an unanswered `/api/airduration`,
-  as it does after a successful one.
+  as it does after a successful one; a read that was still under way when the change ended is not used again.
+  CarLinko may store an unanswered change late, so the first read after it is kept for one minute only. If the
+  second one fails, the first stays until its hour is up, and the server does not log in for it. The short
+  minute and a read that is not used again cost at most one more `/user/vehicle` read each per change, and
+  only when somebody looks. As after every change, there are no `caps` when the first read fails, and an empty
+  answer to it costs a login and a second read.
 
 Additive: no `api_version` bump and no capability ID. A build without the field cannot tell the two
 cases apart, and neither can its client. Checked by `tools/control_unanswered_selftest.py`.
