@@ -265,8 +265,8 @@
   (async () => {
     try{
       const s = await (await fetch('api/status', {cache:'no-store'})).json();
-      if(!s.configured) show('cfg');
-      else if(s.gated && !s.authed) show('unlock');
+      if(s.gated && !s.authed) show('unlock');            // first: a locked server that lost its settings is not "new"
+      else if(!s.configured) show('cfg');
       else if(new URLSearchParams(location.search).has('relogin')) show('cfg');   // banner: log in again
       else location.href = './';
     }catch(e){ show('cfg'); }

@@ -68,3 +68,10 @@
   on every boot; it now has its own file, `session.json`, in the data directory. Changing the dashboard
   password now ends every older session. The 30-day lifetime, the cookie and every route stay the same: no
   `api_version` bump and no capability ID. Updating to this version asks every client to unlock once more.
+- A dashboard with a password stays locked when `creds.json` is missing, damaged or without its password hash,
+  and unlocks with the same password; it returns to normal once a good file is back. The hash is kept in a second
+  file, `gate.json`, in the data directory. A first install and a dashboard without a password work as before.
+  Changed: removing `dash_pw_hash` from `creds.json` no longer takes the password off, `"dash_pw_hash": ""` does;
+  a `creds.json` that is damaged before this version has read a good one locks the dashboard until it is fixed;
+  `POST /api/unlock` can answer 503. Additive, no `api_version` bump and no capability ID. Nobody has to unlock
+  again after this update.

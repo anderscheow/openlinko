@@ -22,6 +22,7 @@ On a private, home or Tailscale host the dashboard can stay open. The moment its
 - Set the service start command to `bash railway_start.sh`.
 - Put the contents of `creds.json` in a `CREDS_JSON` service variable; the script writes it into the volume on every boot.
 - Unlocked browsers and phones stay signed in across a redeploy: the secret that signs their sessions is in `session.json` in the volume, not in `creds.json`. A new `dash_pw_hash` in `CREDS_JSON` signs everyone out.
+- If `CREDS_JSON` is not valid JSON or has no `dash_pw_hash`, a dashboard that had a password stays locked with its last one (kept in `gate.json` in the volume). To take the password off, set `"dash_pw_hash": ""`.
 - It is deliberately **not** the image default. CarLinko allows one live session per account, so a plain `docker run` that quietly started a logger would knock your own app offline.
 
 If you use this, check the logs after every deploy for `railway_start:` and `adaptive logging`; without the start command, nothing logs the car and no error appears.

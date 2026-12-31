@@ -23,7 +23,7 @@ Halaman login dashboard dan `tools/setup.py` mengisi sebagian besar pengaturan s
 | `chemistry` | | `lfp` (default) atau `nmc` — menentukan saran perawatan baterai |
 | `full_charge_days` | | seberapa sering disarankan mengisi sampai 100 %. Default `7` untuk LFP, `90` untuk NMC |
 | `gmaps_key` | | key Google Maps — mengaktifkan perencana perjalanan + peta SPKLU (kalau tidak, fallback ke OSM) |
-| `dashboard_password` | | set (halaman login → Advanced) untuk mengunci dashboard dengan password — **lakukan ini kalau URL bisa dijangkau dari internet** |
+| `dashboard_password` | | set (halaman login → Advanced) untuk mengunci dashboard dengan password — **lakukan ini kalau URL bisa dijangkau dari internet**. Untuk menghapusnya lagi, isi `"dash_pw_hash": ""` di file ini |
 
 > **Tidak di Indonesia? `setup.py` sekarang bertanya.** Ada preset untuk Indonesia, Afrika Selatan, Inggris, dan Eurozone (dan kamu bisa mengetik mata uang lain), lalu menanyakan tarif pengisian, harga bensin, dan satuan ban — jadi semua biaya di dashboard sudah dalam mata uangmu tanpa edit `creds.json` manual. Jalankan ulang `python setup.py` kapan saja untuk mengubahnya; nilai yang sudah ada dipertahankan. Perencana perjalanan + peta charger masih khusus Indonesia (memakai data SPKLU/PLN).
 >

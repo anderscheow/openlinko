@@ -124,6 +124,18 @@ class RedeployTest(unittest.TestCase):
         self.assertEqual(self.get(base, cookie), 401)
         self.assertEqual(self.get(base, self.unlock(base, "another-password")), 200)
 
+    def test_a_redeploy_with_unusable_settings_stays_locked(self):
+        base, stop = self.boot(creds())
+        cookie = self.unlock(base)
+        stop()
+        for settings in ({"region": "sea"}, "not an object"):
+            with self.subTest(settings):
+                base, stop = self.boot(settings)
+                self.assertEqual(self.get(base, "sid="), 401)
+                self.assertEqual(self.get(base, cookie), 200)
+                self.assertEqual(self.get(base, self.unlock(base)), 200)
+                stop()
+
     def test_a_lost_secret_means_unlock_again(self):
         base, stop = self.boot(creds())
         cookie = self.unlock(base)
@@ -159,7 +171,7 @@ class SessionRulesTest(unittest.TestCase):
                     f.write(content)
                 self.assertFalse(server.valid_session(good))
                 # nor a cookie signed with whatever the damaged file would give
-                forged = exp + "." + server._session_sig(exp, secret)
+                forged = exp + "." + server._session_sig(exp, secret, server._gate())
                 self.assertFalse(server.valid_session(base64.urlsafe_b64encode(forged.encode()).decode()))
                 again = server.make_session()
                 self.assertTrue(server.valid_session(again))

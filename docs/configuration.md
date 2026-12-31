@@ -22,7 +22,7 @@ The dashboard login page and `tools/setup.py` fill in most settings automaticall
 | `chemistry` | | `lfp` (default) or `nmc` — picks the battery-care advice |
 | `full_charge_days` | | how often to recommend a 100% charge. Default `7` for LFP, `90` for NMC |
 | `gmaps_key` | | Google Maps key — enables trip planner + SPKLU map (else OSM fallback) |
-| `dashboard_password` | | set it (login page → Advanced) to lock the dashboard behind a password — **do this if the URL is reachable from the internet** |
+| `dashboard_password` | | set it (login page → Advanced) to lock the dashboard behind a password — **do this if the URL is reachable from the internet**. To take it off again, put `"dash_pw_hash": ""` in this file |
 
 > **Not in Indonesia? `setup.py` now asks.** It offers presets for Indonesia, South Africa, the UK
 > and the Eurozone (and lets you type any other currency), then asks for your charging tariff,

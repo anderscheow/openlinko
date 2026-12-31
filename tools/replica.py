@@ -5,8 +5,8 @@ Production is the only dashboard that talks to the car -- CarLinko allows one li
 account -- and the only one that sends push alerts. A mirror runs this in place of the logger:
 every minute it pulls the telemetry production recorded since its own newest frame, and every
 five minutes the owner's files (the maintenance log with its receipts, the price book, the car
-photo) whenever production's copy has changed. push_alerts.db, session.json, creds.json and
-token.txt never travel; production's /api/replica/* routes do not serve them.
+photo) whenever production's copy has changed. push_alerts.db, session.json, gate.json,
+creds.json and token.txt never travel; production's /api/replica/* routes do not serve them.
 
 Telemetry is merged, never deleted: production's row wins a clash on the same second, and frames
 the mirror held before it began mirroring stay. A file production does not have is left as the

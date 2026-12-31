@@ -1,6 +1,7 @@
 **/creds.json
 **/token.txt
 **/session.json
+**/gate.json
 **/__pycache__
 *.pyc
 *.db

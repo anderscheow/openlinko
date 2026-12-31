@@ -79,7 +79,7 @@ class ReplicaTest(unittest.TestCase):
             self.assertEqual(self.status("/api/replica/telemetry"), 404)
 
     def test_alerts_and_credentials_never_leave(self):
-        for name in ("push_alerts.db", "session.json", "creds.json", "token.txt"):
+        for name in ("push_alerts.db", "session.json", "gate.json", "creds.json", "token.txt"):
             with open(os.path.join(self.src, name), "w") as f:
                 f.write("secret")
             self.assertEqual(self.status("/api/replica/files/" + name), 404, name)

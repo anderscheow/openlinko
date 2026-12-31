@@ -23,7 +23,7 @@
 | `chemistry` | | `lfp`（默认）或 `nmc`——决定电池养护建议 |
 | `full_charge_days` | | 建议多久充一次 100 %。LFP 默认 `7`，NMC 默认 `90` |
 | `gmaps_key` | | Google Maps 密钥——启用行程规划器和 SPKLU 地图（否则回退到 OSM） |
-| `dashboard_password` | | 设置后（登录页 → Advanced）用密码锁定仪表盘——**如果该地址可从互联网访问，请务必设置** |
+| `dashboard_password` | | 设置后（登录页 → Advanced）用密码锁定仪表盘——**如果该地址可从互联网访问，请务必设置**。如需取消，请在此文件中写入 `"dash_pw_hash": ""` |
 
 > **不在印尼？`setup.py` 现在会询问。** 它提供印尼、南非、英国和欧元区的预设（也可输入其他货币），然后询问充电电价、汽油价格和轮胎单位——这样仪表盘上所有费用都以你的货币显示，无需手动编辑 `creds.json`。随时可重新运行 `python setup.py` 修改，它会保留你已有的值。行程规划器和充电地图仍仅限印尼（使用 SPKLU/PLN 数据）。
 >

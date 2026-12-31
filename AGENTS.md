@@ -30,8 +30,12 @@ intended server code. Run `python3 tools/ci_check.py`,
 `python3 tools/push_dispatcher_selftest.py`, `python3 tools/pricing_selftest.py`,
 `python3 tools/replica_selftest.py`, `python3 tools/location_selftest.py`, `python3 tools/location_switch_selftest.py`,
 `python3 tools/google_key_selftest.py`, `python3 tools/geocode_selftest.py`,
-`python3 tools/session_selftest.py` before tagging the dashboard. Run the relay
+`python3 tools/session_selftest.py`, `python3 tools/gate_selftest.py` before tagging the dashboard. Run the relay
 tests in the Voltmoss app repository before tagging a relay release.
+
+Whether the dashboard is locked is answered by `_gated()` (`tools/dashboard_gate.py`), never by reading
+`dash_pw_hash` from `creds.json` or by `is_configured()`: both read as "open" and "new" when that file is lost.
+A new route that is not public must refuse without `_authed()` and be added to `tools/gate_selftest.py`.
 
 Upstream syncs are merge commits (`git merge origin/main`), never a rebase of the fork, and never a
 cherry-pick of a whole feature: a cherry-pick gives the fork its own copy under another SHA, so the commit
@@ -94,5 +98,5 @@ then runs `tools/replica.py` instead of the logger and the dispatcher. It merges
 telemetry (production's row wins a same-second clash; staging's older frames
 stay) and copies the owner's files — maintenance log, price book, car photo —
 when production's copy changes, keeping staging's own where production has
-none. `push_alerts.db`, `session.json`, `creds.json` and `token.txt` are never served. These
+none. `push_alerts.db`, `session.json`, `gate.json`, `creds.json` and `token.txt` are never served. These
 routes are operations, not a client feature: no capability ID advertises them.
