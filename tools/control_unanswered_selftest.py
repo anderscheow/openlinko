@@ -52,6 +52,7 @@ ROUTES = {                                     # beside /api/control: a body for
     "/api/scheduledtravel": ({"enabled": True, "hour": 7, "confirm": True}, SETTING + "terminalNoticeConfig"),
 }
 VEHICLE_RAW = server._vehicle_raw              # Base replaces it
+READ = ["GET /user/vehicle"]
 
 
 def vehicle(minutes=10):
@@ -509,6 +510,21 @@ class OtherRoutes(Base):
                 server._VEH_CACHE["t"] = time.time()          # /api/airduration has it read again
                 check(lambda *steps: self.post(path, body, *steps), out)
 
+    def set_clock(self):
+        """The server's clock runs ahead by the seconds in the list this returns."""
+        clock, ahead = time.time, [0]
+        self.patch(time, "time", lambda: clock() + ahead[0])
+        return ahead
+
+    def change(self, reply):
+        """A run-time change that CarLinko answers with `reply`."""
+        self.post("/api/airduration", ROUTES["/api/airduration"][0], reply)
+
+    def look(self, *steps):
+        """(run time /api/controls shows, or None without the controls; what was sent for it)."""
+        caps = self.post("/api/controls", None, *steps).get("caps")
+        return caps and caps["ac"]["airDuration"], self.fake.sent
+
     def test_nothing_left(self):
         self.base = "http://127.0.0.1:%d" % closed_port()
         self.on_every_route(lambda send, out: self.assertAnswered(send(), []))
@@ -573,8 +589,8 @@ class OtherRoutes(Base):
             for lost in (DROP, Raw("<html>")):
                 with self.subTest(path, lost=lost):
                     server._VEH_CACHE["t"] = 0.0
-                    self.assertAnswered(self.post(path, body, lost), ["GET /user/vehicle"])
-                    self.assertUnanswered(self.post(path, body, vehicle(), lost), ["GET /user/vehicle", out])
+                    self.assertAnswered(self.post(path, body, lost), READ)
+                    self.assertUnanswered(self.post(path, body, vehicle(), lost), READ + [out])
 
     def test_a_read_has_no_mark(self):
         for path, out in (("/api/carloc", "POST /maps/deviceLocate"),
@@ -614,7 +630,7 @@ class OtherRoutes(Base):
                 self.post("/api/airduration", body, reply)
                 self.assertEqual(self.fake.sent, [out])
                 caps = self.post("/api/controls", None, vehicle(15))["caps"]
-                self.assertEqual(self.fake.sent, ["GET /user/vehicle"] if again else [])
+                self.assertEqual(self.fake.sent, READ if again else [])
                 self.assertEqual(caps["ac"]["airDuration"], 15 if again else 10)
 
     def test_a_read_that_began_before_the_change_is_not_kept(self):
@@ -630,26 +646,93 @@ class OtherRoutes(Base):
                 with patch("requests.get", overtaken):
                     self.post("/api/controls", None, vehicle(10))
                 caps = self.post("/api/controls", None, vehicle(15))["caps"]
-                self.assertEqual((self.fake.sent, caps["ac"]["airDuration"]), (["GET /user/vehicle"], 15))
+                self.assertEqual((self.fake.sent, caps["ac"]["airDuration"]), (READ, 15))
 
     def test_how_long_the_run_time_is_kept_after_a_change(self):
         """(seconds after the change, whether /api/controls reads CarLinko then), one look after another."""
-        body, _ = ROUTES["/api/airduration"]
-        clock, ahead = time.time, [0]
-        self.patch(time, "time", lambda: clock() + ahead[0])
+        ahead = self.set_clock()
         for reply, looks in (
                 (DROP, ((1, True), (55, False), (65, True), (3600, False), (3700, True))),
                 (GATEWAY, ((50, True), (100, False), (115, True), (3600, False))),
-                (DROP, ((70, True), (200, False), (3600, False))),            # nobody looked in the first minute
+                (DROP, ((70, True), (100, False), (200, True), (3700, False))),   # nobody looked at first
                 ({"code": "0000"}, ((1, True), (65, False), (3500, False), (3700, True)))):
             with self.subTest(reply=reply, looks=looks):
-                self.post("/api/airduration", body, reply)
+                self.change(reply)
                 start = ahead[0]
                 for after, reads in looks:
                     ahead[0] = start + after
-                    self.post("/api/controls", None, vehicle())
-                    self.assertEqual((after, self.fake.sent), (after, ["GET /user/vehicle"] if reads else []))
+                    self.assertEqual((after, self.look(vehicle())[1]), (after, READ if reads else []))
             ahead[0] += 7200
+
+    def test_a_failed_second_read_keeps_the_controls(self):
+        ahead = self.set_clock()
+        temp, out = ROUTES["/api/actemp"]
+        for failed in (DROP, {"code": "0000", "data": []}, STALE, GATEWAY, Raw("<html>")):
+            with self.subTest(failed=failed):
+                self.change(DROP)
+                self.assertEqual(self.look(vehicle(15)), (15, READ))
+                ahead[0] += 65
+                self.assertEqual(self.look(failed), (15, READ))
+                self.assertEqual(self.look(), (15, []))                 # one more read, not one at every look
+                ahead[0] += 3600
+                self.assertEqual(self.look(DROP), (None, READ))         # older than an hour
+                self.change(DROP)
+                self.look(vehicle(15))
+                ahead[0] += 65
+                self.assertAnswered(self.post("/api/actemp", temp, failed, ack("00", out)), READ + [out], ok=True)
+        self.change(DROP)
+        self.look(vehicle(15))
+        ahead[0] += 65
+        os.remove(auth.TOKEN_FILE)
+        self.assertEqual(self.look(), (15, []))
+        self.login.assert_not_called()                                  # it can sign the phone out
+
+    def test_a_failed_first_read_does_not_show_the_old_run_time(self):
+        for reply in (DROP, {"code": "0000"}):
+            with self.subTest(reply=reply):
+                server._VEH_CACHE.update(t=time.time(), v=vehicle(10)["data"][0])
+                self.change(reply)
+                self.assertEqual(self.look(DROP), (None, READ))
+                self.assertEqual(self.look(vehicle(15)), (15, READ))
+
+    def test_a_change_during_the_failing_second_read(self):
+        ahead = self.set_clock()
+        for reply in (DROP, {"code": "0000"}):
+            def overtaken(*args, **kwargs):
+                self.change(reply)
+                raise requests.ConnectionError("broken")
+            with self.subTest(reply=reply):
+                self.change(DROP)
+                self.look(vehicle(10))
+                ahead[0] += 65
+                with patch("requests.get", overtaken):
+                    self.look()
+                self.assertEqual(self.look(DROP), (None, READ))         # not the 10 from before the change
+                self.assertEqual(self.look(vehicle(15)), (15, READ))
+                ahead[0] += 65
+                self.assertEqual(self.look(vehicle(15)), (15, READ if reply is DROP else []))
+
+    def test_a_clock_set_back_before_the_change(self):
+        ahead = self.set_clock()
+        for reply in (DROP, {"code": "0000"}):
+            with self.subTest(reply=reply):
+                server._VEH_CACHE["t"] = 0.0
+                self.assertEqual(self.look(vehicle(10)), (10, READ))
+                ahead[0] -= 30
+                self.change(reply)
+                self.assertEqual(self.look(vehicle(15)), (15, READ))
+
+    def test_a_clock_set_back_after_the_change(self):
+        ahead = self.set_clock()
+        for reply, reads in ((DROP, 2), ({"code": "0000"}, 1)):
+            with self.subTest(reply=reply):
+                self.change(reply)
+                ahead[0] -= 100
+                sent = []
+                for _ in range(20):                                     # a look every ten seconds
+                    sent += self.look(vehicle(15))[1]
+                    ahead[0] += 10
+                self.assertEqual(sent, reads * READ)
 
 
 if __name__ == "__main__":

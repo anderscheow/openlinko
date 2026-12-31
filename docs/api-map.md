@@ -582,10 +582,12 @@ only.
   that was read, as when the read-back runs out of time.
 - After an unanswered setting its value is not known. `/api/settings` reads CarLinko on every call;
   `/api/controls` keeps `airDuration` for an hour and reads it again after an unanswered `/api/airduration`,
-  as it does after a successful one; a read that began before the change ended is not used again. CarLinko
-  may store an unanswered change late, so a read that begins in the first minute after it is kept for one
-  minute only. The short minute and a read that is not used again cost at most one more `/user/vehicle` read
-  each per change, and only when somebody looks.
+  as it does after a successful one; a read that was still under way when the change ended is not used again.
+  CarLinko may store an unanswered change late, so the first read after it is kept for one minute only. If the
+  second one fails, the first stays until its hour is up, and the server does not log in for it. The short
+  minute and a read that is not used again cost at most one more `/user/vehicle` read each per change, and
+  only when somebody looks. As after every change, there are no `caps` when the first read fails, and an empty
+  answer to it costs a login and a second read.
 
 Additive: no `api_version` bump and no capability ID. A build without the field cannot tell the two
 cases apart, and neither can its client. Checked by `tools/control_unanswered_selftest.py`.

@@ -246,7 +246,7 @@ def web_login(email, password, region="sea", gmaps_key=None, dashboard_password=
 # ---- remote control: replaces the CarLinko app (AC / windows / sunroof / liftgate / lock / find) ----
 # Reads the car's OWN vehicleControlConfig for the button set (generic per-car, not J5-hardcoded),
 # and forges the same POST /user/vehicle/remoteControl the app sends. Results arrive over the WS.
-_VEH_CACHE = {"t": 0.0, "v": None}             # `t`: when the read of `v` began
+_VEH_CACHE = {"t": 0.0, "v": None}
 _VEH_FETCH_LOCK = threading.Lock()
 
 def _read_token():
@@ -265,11 +265,10 @@ def _vehicle_raw(force=False):
     `airDuration` is a setting: see _run_time_changed()."""
     import auth, requests
     with _VEH_FETCH_LOCK:
-        began, t = time.time(), _VEH_CACHE["t"]
-        keep = 60 if t < _VEH_CACHE.get("unsure_until", 0) else 3600
-        if (not force and _VEH_CACHE["v"] is not None and began - t < keep
-                and t > _VEH_CACHE.get("changed", 0)):
-            return _VEH_CACHE["v"]
+        changes, age = _VEH_CACHE.get("changes", 0), time.time() - _VEH_CACHE["t"]
+        kept = _VEH_CACHE["v"] if not force and age < 3600 else None
+        if kept is not None and (age < 60 or not _VEH_CACHE.get("unsure")):
+            return kept
 
         def _fetch(token):
             response = requests.get(auth.api_base() + "/user/vehicle",
@@ -286,7 +285,14 @@ def _vehicle_raw(force=False):
                 except (TypeError, ValueError): return None
             return vehicle if isinstance(config, dict) and config else None
 
-        vehicle = _fetch(_read_token())
+        if kept is not None:                   # the second read after an unanswered change: one try, no login
+            _VEH_CACHE["unsure"] = False
+            try: vehicle = _fetch(open(auth.TOKEN_FILE).read().strip())
+            except Exception: vehicle = None
+            if vehicle is None:
+                return kept
+        else:
+            vehicle = _fetch(_read_token())
         if vehicle is None:
             # An expired CarLinko token can return code 0000 with data: [], so
             # checking the response code alone leaves every control disabled.
@@ -297,16 +303,19 @@ def _vehicle_raw(force=False):
         if vehicle is None:
             raise RuntimeError("vehicle controls unavailable after token refresh")
         _VEH_CACHE["v"] = vehicle
-        _VEH_CACHE["t"] = began
+        _VEH_CACHE["t"] = time.time()
+        if _VEH_CACHE.get("changes", 0) != changes:            # a change ended during this read
+            _VEH_CACHE["t"] = 0.0
         return vehicle
 
 def _run_time_changed(unanswered):
-    """The A/C run time in _VEH_CACHE is, or may be, an old one: what was read before now is not used
-    again, a read still under way included. After an `unanswered` change CarLinko may store it late, so a
-    read that begins within a minute is kept for a minute only."""
-    now = _VEH_CACHE["changed"] = time.time()
+    """The A/C run time in _VEH_CACHE is, or may be, an old one: the next look reads it again, and a read
+    still under way is not kept either. CarLinko may store an `unanswered` change late, so the first read
+    after one is kept for a minute only."""
     if unanswered:
-        _VEH_CACHE["unsure_until"] = now + 60
+        _VEH_CACHE["unsure"] = True
+    _VEH_CACHE["changes"] = _VEH_CACHE.get("changes", 0) + 1   # before `t`, for a read that ends just now
+    _VEH_CACHE["t"] = 0.0
 
 def control_caps():
     """What THIS car can be told to do, straight from CarLinko's vehicleControlConfig -- so the
