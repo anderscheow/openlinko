@@ -23,7 +23,7 @@ Halaman log masuk dashboard dan `tools/setup.py` mengisi kebanyakan tetapan seca
 | `chemistry` | | `lfp` (lalai) atau `nmc` — menentukan nasihat penjagaan bateri |
 | `full_charge_days` | | kekerapan mengesyorkan cas 100 %. Lalai `7` untuk LFP, `90` untuk NMC |
 | `gmaps_key` | | kunci Google Maps — mengaktifkan perancang perjalanan + peta SPKLU (jika tidak, kembali kepada OSM) |
-| `dashboard_password` | | tetapkan (halaman log masuk → Advanced) untuk mengunci dashboard dengan kata laluan — **lakukan ini jika URL boleh dicapai dari internet** |
+| `dashboard_password` | | tetapkan (halaman log masuk → Advanced) untuk mengunci dashboard dengan kata laluan — **lakukan ini jika URL boleh dicapai dari internet**. Untuk membuangnya semula, letakkan `"dash_pw_hash": ""` dalam fail ini |
 
 > **Bukan di Indonesia? `setup.py` kini bertanya.** Ia menawarkan pratetap untuk Indonesia, Afrika Selatan, UK dan Zon Euro (dan membenarkan anda menaip mata wang lain), kemudian bertanya tarif pengecasan, harga petrol dan unit tayar — supaya setiap kos pada dashboard dalam mata wang anda tanpa menyunting `creds.json` secara manual. Jalankan semula `python setup.py` pada bila-bila masa untuk mengubahnya; nilai sedia ada dikekalkan. Perancang perjalanan + peta pengecas masih khusus Indonesia (menggunakan data SPKLU/PLN).
 >

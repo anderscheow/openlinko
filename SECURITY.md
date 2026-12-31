@@ -18,7 +18,7 @@ cloud and the optional map services above.
 
 ## Your responsibilities when hosting
 
-- **Never commit** `creds.json`, `token.txt`, `session.json`, your `gmaps_key`, password, VIN or plate. They are
+- **Never commit** `creds.json`, `token.txt`, `session.json`, `gate.json`, your `gmaps_key`, password, VIN or plate. They are
   already in `.gitignore` — keep them there.
 - Prefer to keep the dashboard on a **private network** (LAN or [Tailscale](https://tailscale.com/)).
 - If the dashboard **must** be reachable from the internet, set a `dashboard_password`
@@ -44,6 +44,9 @@ cloud and the optional map services above.
   in `session.json` in the data directory (owner-only, gitignored). No session is stored. They outlive a
   restart or a redeploy. Changing the dashboard password, or deleting `session.json`, ends all of them;
   signing out on one device only removes that device's cookie.
+- The password's hash is also kept in `gate.json` in the data directory (owner-only, gitignored). If `creds.json`
+  is lost or damaged, the dashboard stays locked and the same password still unlocks it. To take the password
+  off, put `"dash_pw_hash": ""` in `creds.json`; removing the key is not enough.
 - The CarLinko request signing key is an **app-global constant** (identical in every install of the
   official app), so bundling it exposes nothing your own APK doesn't already contain.
 

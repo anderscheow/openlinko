@@ -41,12 +41,14 @@ def read_json(path):
 
 def write_private(path, obj):
     """Atomic: the other process never reads half a file. Owner-only from the first byte, like
-    creds.json. server.py keeps its session secret with it too."""
+    creds.json. server.py keeps session.json and gate.json with it too."""
     tmp = f"{path}.{os.getpid()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         with os.fdopen(fd, "w") as f:
             json.dump(obj, f)
+            f.flush()
+            os.fsync(f.fileno())                 # a power cut must not leave an empty file in its place
         os.replace(tmp, path)
     except BaseException:
         try:

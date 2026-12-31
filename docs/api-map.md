@@ -219,6 +219,11 @@ unlock (using it does not extend it) and outlives a restart or a redeploy. It en
 dashboard password changes or the server's `session.json` is lost; the client then gets a 401 and
 unlocks again.
 
+`gated` stays true when the server's settings file cannot be read, and `configured` is then false. A client
+should therefore look at `gated` and `authed` first: while they say locked, `POST /api/login` answers 401
+and only `POST /api/unlock` helps. That route answers 503 with `ok: false` when the server cannot tell
+whether a password is right; it says nothing about the password that was sent.
+
 Capability IDs are stable, lowercase strings. A claim means the **server implements** the route
 and its documented read/write behavior. It does not mean this owner's car exposes the control,
 that their CarLinko account has permission, or that a vendor request will succeed. Clients must

@@ -14,6 +14,7 @@ import maintenance
 import maintenance_records as maint
 import pricing
 import location_settings
+import dashboard_gate
 
 log_setup.configure()
 LOG = logging.getLogger("carlinko.server")
@@ -126,15 +127,16 @@ WEB  = os.path.join(HERE, "..", "web")
 REPLICA_TOKEN = os.environ.get("CARLINKO_REPLICA_TOKEN", "")
 REPLICA_OF = os.environ.get("CARLINKO_REPLICA_OF", "").rstrip("/")
 # The owner's own files a mirror copies. Never push_alerts.db (a mirror must not send
-# alerts), session.json (it must not sign production's cookies), creds.json or token.txt (it must
-# not hold production's CarLinko session).
+# alerts), session.json (it must not sign production's cookies), gate.json (its password is its
+# own), creds.json or token.txt (it must not hold production's CarLinko session).
 REPLICA_FILES = ("maintenance.db", "prices.db", "car-photo.img")
 REPLICA_PAGE_MAX = 5000
 
 def _creds():
     try:
         with open(os.path.join(_DATA, "creds.json")) as f:
-            return json.load(f)
+            c = json.load(f)
+        return c if isinstance(c, dict) else {}
     except Exception:
         return {}
 
@@ -963,8 +965,12 @@ SESSION_TTL = 30 * 86400
 SESSION_FILE = "session.json"
 _session_lock = threading.Lock()
 
+def _gate():
+    """creds.json's password, or the last one known when that file is lost (dashboard_gate.py)."""
+    return dashboard_gate.read(_DATA, remember=not DEMO)
+
 def _gated():
-    return (not DEMO) and bool(_creds().get("dash_pw_hash"))   # demo is never gated
+    return (not DEMO) and _gate().locked                   # demo is never gated
 
 def _save_creds(c):
     """Write-then-rename: a direct `open(cpath, "w")` truncates in place, so two writers racing on
@@ -998,11 +1004,10 @@ def _session_secret(create=False):
         location_settings.write_private(path, {"secret": secret})
         return secret
 
-def _session_sig(exp, secret):
+def _session_sig(exp, secret, gate):
     """Signs a cookie's expiry. The stored password hash is part of the key, so a changed dashboard
     password ends every session, whether it came from the login page or from creds.json."""
-    c = _creds()
-    key = "%s:%s:%s" % (secret, c.get("dash_salt"), c.get("dash_pw_hash"))
+    key = "%s:%s:%s" % (secret, gate.salt, gate.pw_hash)
     return hmac.new(key.encode(), exp.encode(), hashlib.sha256).hexdigest()
 
 def _hash_pw(pw, salt):
@@ -1014,20 +1019,20 @@ def set_dashboard_password(pw):
     _save_creds(c)
 
 def check_dashboard_password(pw):
-    c = _creds(); h, salt = c.get("dash_pw_hash"), c.get("dash_salt")
-    return bool(h and salt) and hmac.compare_digest(h, _hash_pw(pw, salt))
+    g = _gate()
+    return bool(g.pw_hash and g.salt) and hmac.compare_digest(g.pw_hash, _hash_pw(pw, g.salt))
 
 def make_session():
     exp = str(int(time.time()) + SESSION_TTL)
-    sig = _session_sig(exp, _session_secret(create=True))
+    sig = _session_sig(exp, _session_secret(create=True), _gate())
     return base64.urlsafe_b64encode(f"{exp}.{sig}".encode()).decode()
 
 def valid_session(tok):
     try:
         exp, sig = base64.urlsafe_b64decode((tok or "").encode()).decode().split(".", 1)
         if int(exp) < time.time(): return False
-        secret = _session_secret()
-        return secret is not None and hmac.compare_digest(sig, _session_sig(exp, secret))
+        secret, gate = _session_secret(), _gate()
+        return bool(secret and gate.pw_hash) and hmac.compare_digest(sig, _session_sig(exp, secret, gate))
     except Exception:
         return False
 
@@ -4040,9 +4045,10 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/charges/prices":
             self._price_write(path); return
         if path == "/api/login":
-            # public only for the first run; once set up and password-gated, re-pointing the dashboard
-            # at another account (and minting a session) needs an unlocked session first
-            if is_configured() and _gated() and not self._authed():
+            # public only for the first run; once password-gated, re-pointing the dashboard at another
+            # account (and minting a session) needs an unlocked session first. Not a question of
+            # is_configured(): a lost creds.json reads as "not set up"
+            if _gated() and not self._authed():
                 self._send(401, b'{"ok":false,"error":"Unlock the dashboard first."}', "application/json"); return
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -4074,6 +4080,9 @@ class H(BaseHTTPRequestHandler):
             try:
                 n = int(self.headers.get("Content-Length") or 0)
                 body = json.loads(self.rfile.read(n).decode() or "{}")
+                if _gated() and not _gate().pw_hash:       # not "wrong password": a client would forget it
+                    self._send(503, b'{"ok":false,"error":"The dashboard cannot read its settings. '
+                                    b'Its server log says what to do."}', "application/json"); return
                 if check_dashboard_password(body.get("password") or ""):
                     self._send(200, b'{"ok":true}', "application/json", self._set_cookie())
                 else:
@@ -4334,6 +4343,7 @@ def main():
         LOG.info("dashboard starting in demo mode on port %d", port)
     else:
         _ensure_db()                                       # so a brand-new install serves without crashing
+        _gate()                                            # remember the password before anything can be lost
         LOG.info("dashboard starting on port %d (db=%s)", port, os.path.abspath(DB))
     ThreadingHTTPServer(("0.0.0.0", port), H).serve_forever()
 
