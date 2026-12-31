@@ -214,6 +214,11 @@ evaluator sends the event with no value in that case (`push_evaluator.VOLT12_LOW
 breaking summary payload changes. A new route or operation adds a capability ID without bumping
 that number. Git `release-X.Y.Z` tags identify source releases, not another HTTP version.
 
+`authed` follows the `sid` cookie `POST /api/unlock` sets. A cookie is valid for 30 days from that
+unlock (using it does not extend it) and outlives a restart or a redeploy. It ends earlier only when the
+dashboard password changes or the server's `session.json` is lost; the client then gets a 401 and
+unlocks again.
+
 Capability IDs are stable, lowercase strings. A claim means the **server implements** the route
 and its documented read/write behavior. It does not mean this owner's car exposes the control,
 that their CarLinko account has permission, or that a vendor request will succeed. Clients must

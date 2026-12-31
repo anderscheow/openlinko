@@ -17,6 +17,9 @@ device.json
 tools/device.json
 creds.json
 tools/creds.json
+# the secret that signs dashboard session cookies
+session.json
+tools/session.json
 
 # cached copy of the car render fetched from CarLinko's CDN
 car-photo.img

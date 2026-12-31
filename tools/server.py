@@ -126,7 +126,8 @@ WEB  = os.path.join(HERE, "..", "web")
 REPLICA_TOKEN = os.environ.get("CARLINKO_REPLICA_TOKEN", "")
 REPLICA_OF = os.environ.get("CARLINKO_REPLICA_OF", "").rstrip("/")
 # The owner's own files a mirror copies. Never push_alerts.db (a mirror must not send
-# alerts), creds.json or token.txt (it must not hold production's CarLinko session).
+# alerts), session.json (it must not sign production's cookies), creds.json or token.txt (it must
+# not hold production's CarLinko session).
 REPLICA_FILES = ("maintenance.db", "prices.db", "car-photo.img")
 REPLICA_PAGE_MAX = 5000
 
@@ -957,6 +958,10 @@ def control_and_confirm(op, timeout=20, wake=True, settle=18.0):
 
 # ---- optional dashboard auth (off by default; set a dashboard_password to gate public hosting) ----
 SESSION_TTL = 30 * 86400
+# The secret that signs session cookies. Not in creds.json: on Railway, railway_start.sh rewrites that
+# file from CREDS_JSON on every boot, which dropped the secret and signed every phone out at each deploy.
+SESSION_FILE = "session.json"
+_session_lock = threading.Lock()
 
 def _gated():
     return (not DEMO) and bool(_creds().get("dash_pw_hash"))   # demo is never gated
@@ -979,11 +984,26 @@ def _save_creds(c):
     except Exception: pass
     os.replace(tmp, cpath)
 
-def _session_secret():
+def _session_secret(create=False):
+    """The secret in session.json, or None when the file is missing or damaged: no cookie is valid then.
+    Only signing in (`create`) makes a new one."""
+    path = os.path.join(_DATA, SESSION_FILE)
+    with _session_lock:                                    # two first sign-ins must share one secret
+        secret = location_settings.read_json(path).get("secret")
+        if isinstance(secret, str) and re.fullmatch(r"[0-9a-f]{64}", secret):
+            return secret
+        if not create:
+            return None
+        secret = secrets.token_hex(32)
+        location_settings.write_private(path, {"secret": secret})
+        return secret
+
+def _session_sig(exp, secret):
+    """Signs a cookie's expiry. The stored password hash is part of the key, so a changed dashboard
+    password ends every session, whether it came from the login page or from creds.json."""
     c = _creds()
-    if not c.get("session_secret"):
-        c["session_secret"] = secrets.token_hex(32); _save_creds(c)
-    return c["session_secret"].encode()
+    key = "%s:%s:%s" % (secret, c.get("dash_salt"), c.get("dash_pw_hash"))
+    return hmac.new(key.encode(), exp.encode(), hashlib.sha256).hexdigest()
 
 def _hash_pw(pw, salt):
     return hashlib.sha256((salt + ":" + pw).encode()).hexdigest()
@@ -991,7 +1011,7 @@ def _hash_pw(pw, salt):
 def set_dashboard_password(pw):
     c = _creds(); c["dash_salt"] = secrets.token_hex(8)
     c["dash_pw_hash"] = _hash_pw(pw, c["dash_salt"])
-    c.setdefault("session_secret", secrets.token_hex(32)); _save_creds(c)
+    _save_creds(c)
 
 def check_dashboard_password(pw):
     c = _creds(); h, salt = c.get("dash_pw_hash"), c.get("dash_salt")
@@ -999,15 +1019,15 @@ def check_dashboard_password(pw):
 
 def make_session():
     exp = str(int(time.time()) + SESSION_TTL)
-    sig = hmac.new(_session_secret(), exp.encode(), hashlib.sha256).hexdigest()
+    sig = _session_sig(exp, _session_secret(create=True))
     return base64.urlsafe_b64encode(f"{exp}.{sig}".encode()).decode()
 
 def valid_session(tok):
     try:
         exp, sig = base64.urlsafe_b64decode((tok or "").encode()).decode().split(".", 1)
         if int(exp) < time.time(): return False
-        good = hmac.new(_session_secret(), exp.encode(), hashlib.sha256).hexdigest()
-        return hmac.compare_digest(sig, good)
+        secret = _session_secret()
+        return secret is not None and hmac.compare_digest(sig, _session_sig(exp, secret))
     except Exception:
         return False
 

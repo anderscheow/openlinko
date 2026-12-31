@@ -63,3 +63,8 @@
   field stay the same.
 - After a change of the A/C run time, `/api/controls` no longer keeps minutes it was already reading when the
   change ended, and after an unanswered change it reads them once more after a minute.
+- A phone or browser that unlocked the dashboard stays signed in when the server restarts or is redeployed.
+  The secret that signs sessions was kept in `creds.json`, which `railway_start.sh` rewrites from `CREDS_JSON`
+  on every boot; it now has its own file, `session.json`, in the data directory. Changing the dashboard
+  password now ends every older session. The 30-day lifetime, the cookie and every route stay the same: no
+  `api_version` bump and no capability ID. Updating to this version asks every client to unlock once more.

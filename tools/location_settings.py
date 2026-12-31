@@ -29,7 +29,7 @@ def flag(v):
     return str(v or "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def _read(path):
+def read_json(path):
     """The file's JSON object, or {} for a missing, unreadable or non-object file."""
     try:
         with open(path) as f:
@@ -39,8 +39,9 @@ def _read(path):
     return d if isinstance(d, dict) else {}
 
 
-def _write(path, obj):
-    """Atomic: the other process never reads half a file. Owner-only, like creds.json."""
+def write_private(path, obj):
+    """Atomic: the other process never reads half a file. Owner-only from the first byte, like
+    creds.json. server.py keeps its session secret with it too."""
     tmp = f"{path}.{os.getpid()}.tmp"
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
@@ -58,17 +59,17 @@ def _write(path, obj):
 def enabled(data_dir, creds=None):
     """location.json's `enabled` when it says so, else creds.json's `location`, else off. A value in
     location.json that is not a recognisable switch counts as off, never as the creds.json default."""
-    s = _read(os.path.join(data_dir, SETTINGS_FILE))
+    s = read_json(os.path.join(data_dir, SETTINGS_FILE))
     if "enabled" in s:
         return flag(s["enabled"])
     if creds is None:
-        creds = _read(os.path.join(data_dir, "creds.json"))
+        creds = read_json(os.path.join(data_dir, "creds.json"))
     return flag(creds.get("location"))
 
 
 def set_enabled(data_dir, on):
     """Flip the switch. The logger sees it within one tick; switching off is also what makes it forget a 50052."""
-    _write(os.path.join(data_dir, SETTINGS_FILE), {"enabled": bool(on)})
+    write_private(os.path.join(data_dir, SETTINGS_FILE), {"enabled": bool(on)})
 
 
 def keep_days(creds):
