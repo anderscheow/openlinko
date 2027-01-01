@@ -212,21 +212,27 @@ def is_configured():
 # CarLinko regions that answer a login (checked 25 Nov 2026); the API host is cqr-api-<region>.hzhjcl.com
 REGIONS_HINT = "sea, emea, me, saf, vn"
 
+class LoginRefused(ValueError):
+    """The form or CarLinko is why a login failed, not this server. The text is for the person."""
+
 def web_login(email, password, region="sea", gmaps_key=None, dashboard_password=None):
     """Run the same flow as setup.py from a browser POST: log in, auto-detect the car, persist."""
     c = _creds()
     region = (region or "sea").strip().lower() or "sea"
     if not re.fullmatch(r"[a-z]{2,8}", region):        # it becomes part of the API host name
-        raise ValueError("region must be a short name such as " + REGIONS_HINT)
+        raise LoginRefused("region must be a short name such as " + REGIONS_HINT)
     c["email"] = email.strip(); c["password"] = password; c["region"] = region
     if gmaps_key and gmaps_key.strip():
         c["gmaps_key"] = gmaps_key.strip()
     _save_creds(c)
     import auth, requests
     auth._C = auth.cfg()
-    token = auth.login(manual=True)                        # writes token.txt; raises on bad creds; clears a block
-    data = requests.get(auth.api_base() + "/user/vehicle",
-                        headers=auth.headers_for({}, token=token), timeout=20).json().get("data")
+    try:
+        token = auth.login(manual=True)                    # writes token.txt; raises on bad creds; clears a block
+        data = requests.get(auth.api_base() + "/user/vehicle",
+                            headers=auth.headers_for({}, token=token), timeout=20).json().get("data")
+    except requests.RequestException as e:
+        raise LoginRefused("CarLinko could not be reached. Try again in a moment.") from e
     v = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
     if v.get("vehicleId"):
         c["vehicle_id"] = str(v["vehicleId"]); c["device_sn"] = str(v.get("deviceId") or "")
@@ -3480,6 +3486,26 @@ class H(BaseHTTPRequestHandler):
             return reply({"ok": False, "error": str(e)[:200]})
         reply({"ok": False, "error": "unknown action"}, 404)
 
+    def _sign_in_fields(self, *names):
+        """These text fields of a sign-in request, "" for one left out. None after a 400: a body that
+        cannot be read is the sender's mistake."""
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n).decode() or "{}")
+            fields = [body.get(name) or "" for name in names]
+            if all(isinstance(value, str) for value in fields):
+                return fields
+        except (ValueError, AttributeError, RecursionError):
+            pass
+        self._send(400, b'{"ok":false,"error":"bad request"}', "application/json")
+
+    def _sign_in_error(self, path, e):
+        """This server failed, whatever was sent. Not a 200: a client takes ok:false in a 200 for a wrong
+        password and forgets the one it saved. What went wrong is for the log only."""
+        _log_exception("%s %s failed" % (self.command, path), e)
+        self._send(500, b'{"ok":false,"error":"Server error: the sign-in could not be completed. '
+                        b'Try again, or look at the server log."}', "application/json")
+
     def _set_cookie(self):
         return {"Set-Cookie": f"sid={make_session()}; HttpOnly; SameSite=Lax; Path=/; Max-Age={SESSION_TTL}"}
 
@@ -4050,22 +4076,25 @@ class H(BaseHTTPRequestHandler):
             # is_configured(): a lost creds.json reads as "not set up"
             if _gated() and not self._authed():
                 self._send(401, b'{"ok":false,"error":"Unlock the dashboard first."}', "application/json"); return
+            fields = self._sign_in_fields("email", "password", "region", "gmaps_key", "dashboard_password")
+            if fields is None:
+                return
+            email, password, region, gmaps_key, dashboard_password = fields
+            email = email.strip()
             try:
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n).decode() or "{}")
-                email = (body.get("email") or "").strip()
-                password = body.get("password") or ""
                 if not email or not password:
                     self._send(400, json.dumps({"ok": False, "error": "email and password required"}).encode(), "application/json")
                     return
-                veh = web_login(email, password, body.get("region") or "sea",
-                                body.get("gmaps_key"), body.get("dashboard_password"))
+                veh = web_login(email, password, region or "sea", gmaps_key, dashboard_password)
                 self._send(200, json.dumps({"ok": True, "vehicle": veh}).encode(),
                            "application/json", self._set_cookie())   # log them straight in
             except Exception as e:
-                _log_exception("%s %s failed" % (self.command, path), e)
                 msg = str(e)
-                if "login failed" in msg.lower() or "code" in msg.lower():
+                refused = msg.startswith("login failed")       # auth.login(): CarLinko said no
+                if not refused and not isinstance(e, LoginRefused):
+                    self._sign_in_error(path, e); return
+                _log_exception("%s %s failed" % (self.command, path), e.__cause__ or e)
+                if refused:
                     m = re.search(r"'code': '(\d+)'", msg)
                     code = m.group(1) if m else "?"
                     if code == "10012":                    # CarLinko: 用户不存在 (user does not exist)
@@ -4077,19 +4106,19 @@ class H(BaseHTTPRequestHandler):
                 self._send(200, json.dumps({"ok": False, "error": msg[:160]}).encode(), "application/json")
             return
         if path == "/api/unlock":                          # re-enter the dashboard password to get a session
+            fields = self._sign_in_fields("password")
+            if fields is None:
+                return
             try:
-                n = int(self.headers.get("Content-Length") or 0)
-                body = json.loads(self.rfile.read(n).decode() or "{}")
                 if _gated() and not _gate().pw_hash:       # not "wrong password": a client would forget it
                     self._send(503, b'{"ok":false,"error":"The dashboard cannot read its settings. '
                                     b'Its server log says what to do."}', "application/json"); return
-                if check_dashboard_password(body.get("password") or ""):
+                if check_dashboard_password(fields[0]):
                     self._send(200, b'{"ok":true}', "application/json", self._set_cookie())
                 else:
                     self._send(200, json.dumps({"ok": False, "error": "Wrong password."}).encode(), "application/json")
             except Exception as e:
-                _log_exception("%s %s failed" % (self.command, path), e)
-                self._send(200, json.dumps({"ok": False, "error": str(e)[:120]}).encode(), "application/json")
+                self._sign_in_error(path, e)
             return
         if path == "/api/relogin":                     # banner "try now": one guarded login attempt
             if not self._authed():

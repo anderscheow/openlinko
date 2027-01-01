@@ -75,3 +75,7 @@
   a `creds.json` that is damaged before this version has read a good one locks the dashboard until it is fixed;
   `POST /api/unlock` can answer 503. Additive, no `api_version` bump and no capability ID. Nobody has to unlock
   again after this update.
+- `POST /api/unlock` and `POST /api/login` answer 500 when the server itself fails, for example on a full disk,
+  and 400 for a body they cannot read. Both used to be a 200 with `ok: false`, which a client takes for a wrong
+  password. The text no longer carries the server's own error message. A wrong password and CarLinko's refusals
+  are answered as before. No `api_version` bump and no capability ID.

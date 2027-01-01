@@ -224,6 +224,19 @@ should therefore look at `gated` and `authed` first: while they say locked, `POS
 and only `POST /api/unlock` helps. That route answers 503 with `ok: false` when the server cannot tell
 whether a password is right; it says nothing about the password that was sent.
 
+Answers of the two sign-in routes, all JSON with `ok`. Only a 200 with `ok: false` is about what was typed:
+
+| Status | `POST /api/unlock` | `POST /api/login` |
+|---|---|---|
+| 200, `ok: true` | unlocked, sets `sid` | car connected, sets `sid` |
+| 200, `ok: false` | wrong password | CarLinko refused the login or could not be reached, or the region is not valid; `error` says which |
+| 400 | the body is not a JSON object with text fields | the same, or the email or password is missing |
+| 401 | never | the dashboard is locked: unlock first |
+| 500 | the server failed, for example because it cannot write to its disk | the same |
+| 503 | the server cannot read its settings | never |
+
+A client must keep a saved password on everything but the 200 with `ok: false`.
+
 Capability IDs are stable, lowercase strings. A claim means the **server implements** the route
 and its documented read/write behavior. It does not mean this owner's car exposes the control,
 that their CarLinko account has permission, or that a vendor request will succeed. Clients must
