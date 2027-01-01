@@ -8,7 +8,7 @@ server's two read-only views. Nothing here touches the network or real data.
 Based on anderscheow's tools/location_selftest.py (https://github.com/anderscheow/openlinko, commit
 926e795, MIT), adapted to this branch: there is no region box here, the location thread is driven
 through _loc_step() with a fake clock, and the first-position (lng +-18, lat +-9) and stored-fix
-repair cases are added. anderscheow's case (E 101.77414 sent as 10.177414) is used as is, plus
+repair cases are added: a longitude one digit short (E 101.07342 sent as 10.107342, a made-up fix), and
 the three shifts a Tiggo 7 showed in one night (lng / 10, lng / 100, lat / 10).
 
 This fork also has the dashboard switch (location_settings.py); its checks are in
@@ -41,8 +41,8 @@ import server   # noqa: E402
 
 KL = (3.139, 101.6869)                        # a plausible fix in Kuala Lumpur
 BKK = (13.7563, 100.5018)                     # Bangkok: outside both first-fix bands, so kept at once
-SHORT_CASE = (3.048407, 10.177414)            # anderscheow's live case: E 101.77414 lost a digit
-SHORT_REAL = (3.048407, 101.77414)
+SHORT_CASE = (4.597312, 10.107342)            # Ipoh's railway station, its E 101.07342 one digit short
+SHORT_REAL = (4.597312, 101.07342)
 # The three shifts a Tiggo 7 in Malaysia showed in one night, every digit kept (the last two one second
 # after a parked read of the same spot). Made-up places with the same shape, not the car's real ones.
 T7_SPOT = (6.121347, 100.367198)
@@ -591,7 +591,7 @@ class FirstPositionTest(LoopHarness):
         self.assertEqual(self.locate.call_count, 1)                              # the check waits 45 s
         self.tick(5)
         self.assertEqual(self.locate.call_count, 2)
-        self.assertEqual(self.lngs(), [101.77414])                               # only the real one is kept
+        self.assertEqual(self.lngs(), [101.07342])                               # only the real one is kept
         self.assertIn("shifted; kept the second read", self.out.getvalue())
 
     def test_a_real_first_fix_inside_18_is_kept(self):
@@ -614,7 +614,7 @@ class FirstPositionTest(LoopHarness):
         self.tick(45); self.tick(45)
         self.assertEqual(self.stored(), 0)
         self.tick(45)
-        self.assertEqual(self.lngs(), [10.17741])                                # kept as read; see the safety net
+        self.assertEqual(self.lngs(), [10.10734])                                # kept as read; see the safety net
         self.assertIn("no second read", self.out.getvalue())
 
     def test_50052_during_the_check_does_not_switch_location_off(self):
@@ -628,10 +628,10 @@ class FirstPositionTest(LoopHarness):
     def test_if_both_reads_were_short_the_next_good_read_corrects_them(self):
         self.locate.return_value = SHORT_CASE
         self.tick(); self.tick(45)                                               # short twice (rare)
-        self.assertEqual(self.lngs(), [10.17741, 10.17741])
+        self.assertEqual(self.lngs(), [10.10734, 10.10734])
         self.locate.return_value = SHORT_REAL
         self.drive()                                                             # the next read is right
-        self.assertEqual(self.lngs(), [101.77414, 101.77414, 101.77414])          # corrected, kept at once
+        self.assertEqual(self.lngs(), [101.07342, 101.07342, 101.07342])          # corrected, kept at once
         self.assertIn("corrected 2 rows", self.out.getvalue())
 
     def test_a_first_fix_with_its_longitude_shifted_by_100_is_checked(self):
@@ -685,7 +685,7 @@ class FirstPositionTest(LoopHarness):
         self.locate.return_value = (48.1, 11.5)
         self.drive()
         out = self.out.getvalue()
-        for needle in ("3.048", "10.177", "101.77", "48.1", "11.5"):
+        for needle in ("4.597", "10.107", "101.07", "48.1", "11.5"):
             self.assertNotIn(needle, out)
         for said in ("checking the first position", "corrected", "50052", "dropped a fix"):
             self.assertIn(said, out)
