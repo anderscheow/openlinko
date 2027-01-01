@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""The dashboard's password lock when creds.json is lost or damaged (tools/dashboard_gate.py).
+"""The dashboard's password lock when creds.json is lost or damaged (tools/dashboard_gate.py), and what
+the two sign-in routes answer when something goes wrong.
 
 A real HTTP server over a temporary data directory. Everything that would reach CarLinko or the car
 is replaced by a mock, which also shows whether a request got that far.
@@ -49,7 +50,8 @@ WRITES = (("POST", "/api/control"), ("POST", "/api/forcerefresh"), ("POST", "/ap
           ("PUT", "/api/maintenance/preferences"), ("POST", "/api/hu/scan"), ("POST", "/api/login"))
 
 
-class GateTest(unittest.TestCase):
+class ServerTest(unittest.TestCase):
+    """The server under test and the helpers; the tests are in the classes below."""
     def setUp(self):
         self.data = tempfile.TemporaryDirectory()
         self.addCleanup(self.data.cleanup)
@@ -98,11 +100,12 @@ class GateTest(unittest.TestCase):
                 self.skipTest("root reads every file")
             os.chmod(path, 0)
 
-    def request(self, method, path, body=None, cookie=None):
+    def request(self, method, path, body=None, cookie=None, raw=None):
         conn = http.client.HTTPConnection("127.0.0.1", self.httpd.server_port, timeout=5)
         try:
             headers = {"Content-Type": "application/json", **({"Cookie": cookie} if cookie else {})}
-            conn.request(method, path, json.dumps(body or {}) if method != "GET" else None, headers)
+            sent = raw if raw is not None else json.dumps(body or {})
+            conn.request(method, path, sent if method != "GET" else None, headers)
             response = conn.getresponse()
             if response.getheader("Content-Type") == "text/event-stream":
                 return response.status, None, None
@@ -119,6 +122,8 @@ class GateTest(unittest.TestCase):
         _, answer, cookie = self.request("POST", "/api/unlock", {"password": password})
         return cookie.split(";")[0] if answer["ok"] else None
 
+
+class GateTest(ServerTest):
     def assert_locked(self):
         status = self.status()
         self.assertEqual((status["gated"], status["authed"]), (True, False))
@@ -246,6 +251,78 @@ class GateTest(unittest.TestCase):
             self.assert_locked()
             self.write(json.dumps(ACCOUNT))
             self.assertFalse(self.status()["gated"])
+
+
+WEB_LOGIN = server.web_login                                   # the real one: ServerTest replaces it
+
+
+class SignInAnswersTest(ServerTest):
+    """A client forgets a saved password the server called wrong, so only a wrong password may say so."""
+    FORM = {"email": "owner@example.com", "password": "x", "region": "sea", "dashboard_password": PASSWORD}
+
+    def setUp(self):
+        super().setUp()
+        self.write(json.dumps({**ACCOUNT, **LOCK}))
+        self.carlinko = MagicMock(return_value="token")
+        self.use(patch.object(server, "web_login", WEB_LOGIN))
+        self.no_connection = type("ConnectionError", (OSError,), {})       # as in requests: an OSError
+        vehicle = MagicMock(**{"json.return_value": {"data": [{"vehicleId": 1, "deviceId": 2}]}})
+        self.use(patch.dict(sys.modules, auth=types.SimpleNamespace(
+            login=self.carlinko, cfg=dict, api_base=lambda: "", headers_for=lambda *a, **k: {}),
+            requests=types.SimpleNamespace(get=lambda *a, **k: vehicle, RequestException=self.no_connection)))
+
+    def assert_server_error(self, answer):
+        status, body, cookie = answer
+        self.assertEqual((status, body["ok"], cookie), (500, False, None))
+        self.assertIn("server error", body["error"].lower())
+        for internal in ("Errno", self.data.name, ".json", ".tmp", "No space", "OSError"):
+            self.assertNotIn(internal, body["error"])
+
+    def test_unlocking_when_the_session_cannot_be_written(self):
+        session = os.path.join(self.data.name, server.SESSION_FILE)
+        os.mkdir(session)                                      # lost, and nothing can be put in its place
+        self.assert_server_error(self.request("POST", "/api/unlock", {"password": PASSWORD}))
+        wrong = self.request("POST", "/api/unlock", {"password": "wrong"})
+        self.assertEqual(wrong, (200, {"ok": False, "error": "Wrong password."}, None))
+        os.rmdir(session)
+        self.assertTrue(self.status(self.unlock())["authed"])
+
+    def test_setting_up_when_nothing_can_be_written(self):
+        self.write(None), self.write(None, self.gate)
+        with patch.object(server, "_save_creds", side_effect=OSError(28, "No space left on device", self.creds)):
+            self.assert_server_error(self.request("POST", "/api/login", self.FORM))
+        with patch.object(server.location_settings, "write_private", side_effect=OSError(28, "No space", self.gate)):
+            self.assert_server_error(self.request("POST", "/api/login", self.FORM))
+
+    def test_what_carlinko_or_the_form_refused_is_not_a_server_error(self):
+        cases = (
+            (RuntimeError("login failed: {'code': '10012'}"), {}, "No CarLinko account with that email"),
+            (RuntimeError("login failed: {'code': '10001'}"), {}, "Login failed (code 10001)"),
+            (self.no_connection("host='secret'"), {}, "CarLinko could not be reached"),
+            (None, {"region": "not a region"}, "region must be a short name"),
+        )
+        for error, change, text in cases:
+            with self.subTest(text):
+                self.write(None), self.write(None, self.gate)
+                self.carlinko.side_effect = error
+                status, body, cookie = self.request("POST", "/api/login", {**self.FORM, **change})
+                self.assertEqual((status, body["ok"], cookie), (200, False, None))
+                self.assertIn(text, body["error"])
+                self.assertNotIn("secret", body["error"])
+
+    def test_a_good_setup_signs_in(self):
+        self.write(None), self.write(None, self.gate)
+        status, body, cookie = self.request("POST", "/api/login", self.FORM)
+        self.assertEqual((status, body["ok"]), (200, True))
+        self.assertTrue(self.status(cookie.split(";")[0])["authed"])
+
+    def test_a_malformed_request_is_the_senders_mistake(self):
+        for raw in ("{torn", "[]", '"text"', '{"password": 5, "email": "a@b.c"}'):
+            with self.subTest(raw):
+                self.write(json.dumps({**ACCOUNT, **LOCK}))
+                self.assertEqual(self.request("POST", "/api/unlock", raw=raw)[0], 400)
+                self.write(None), self.write(None, self.gate)
+                self.assertEqual(self.request("POST", "/api/login", raw=raw)[0], 400)
 
 
 if __name__ == "__main__":
